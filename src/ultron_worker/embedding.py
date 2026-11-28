@@ -262,11 +262,17 @@ def ensure(
         raise Held(why)
     doc = DOC_PREFIX + " ".join(p for p in (text, f"Visual: {visual}" if visual else "") if p)
     vector = _embed(ctx, doc[: TEXT_MAX + VISUAL_MAX + 64])
-    old = data.get("embedding")
-    if isinstance(old, dict) and old.get("model_id") == mid and old.get("vector") == vector:
-        return {"outcome": "current", "embedding": old, "input_hash": ihash}
     stamp = {"model_id": mid, "model_version": mid.split("@", 1)[1], "dims": DIMS,
              "input_hash": ihash, "generated_at": now(), "source_ref": ctx.task_id}  # fmt: skip
+    old = data.get("embedding")
+    if isinstance(old, dict) and old.get("model_id") == mid and old.get("vector") == vector:
+        # the stored vector is this input's: record the input so the next run skips cheaply
+        prev = ledger_entry(ctx, record_id) if record_id else {}
+        if prev.get("model_id") == mid and prev.get("generated_at"):
+            stamp.update(generated_at=prev["generated_at"], source_ref=prev.get("source_ref"))
+        if record_id:
+            remember(ctx, record_id, stamp)
+        return {"outcome": "current", "embedding": old, "input_hash": ihash, "stamp": stamp}
     field = {"model_id": mid, "dims": DIMS, "vector": vector,
              **{k: stamp[k] for k in RECORD_STAMPS}}  # fmt: skip
     return {"outcome": "embedded", "embedding": field, "stamp": stamp, "input_hash": ihash,

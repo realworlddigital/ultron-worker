@@ -283,3 +283,23 @@ def test_clip_segment_embed_false_keeps_existing_clip_vectors(env) -> None:
     after = {k: d["data"]["embedding"] for k, d in env.bb.assets.items()
              if d["data"].get("parent_asset_id")}  # fmt: skip
     assert before and after == before
+
+
+def test_lost_ledger_is_rebuilt_without_rewriting_records(env) -> None:
+    env.run("embed_assets", orgs=ORGS)
+    ledger = env.runner.cfg.state_dir / emb.LEDGER
+    first = json.loads(ledger.read_text())
+    ledger.unlink()
+    before = json.loads(json.dumps(env.bb.assets))
+    _, report = env.run("embed_assets", "t2", orgs=ORGS)
+    assert report["totals"]["embedded"] == 0 and report["totals"]["current"] == 3
+    assert env.bb.assets == before
+
+    def inputs(doc):
+        return {k: {f: v for f, v in e.items() if f not in ("generated_at", "source_ref")}
+                for k, e in doc.items()}  # fmt: skip
+
+    assert inputs(json.loads(ledger.read_text())) == inputs(first)
+    calls = len(env.ollama.calls)
+    env.run("embed_assets", "t3", orgs=ORGS)
+    assert len(env.ollama.calls) == calls  # current again from the rebuilt ledger
