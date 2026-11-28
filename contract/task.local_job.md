@@ -187,6 +187,43 @@ No `needs_review`, `merge_ready` or `going_live`: a local job has no PR and no g
 `transition_actors` should reserve `dispatched -> in_progress`, `in_progress -> done` and
 `in_progress -> needs_david` to the runner actor (and David).
 
+## `embed_assets` (catalog records -> their `embedding`)
+
+Gives published `record.media_asset` records (assets and clips) their embedding, in the
+catalog's **one** vector space: `nomic-embed-text:v1.5` served by the local Ollama, 768 dims,
+for every asset, clip and (later) search query. `inputs` are folders (as `catalog_publish`:
+the TOC's folder indexes at or under each, plus the clips this runner's `clip_segment` jobs
+published from those assets) and/or record ids (`mas_<24 hex>`, asset or clip). `model`
+(optional) is the vision model that describes frames, default `muse-glimmer:30b`; naming the
+embedding model there is refused. `output` is a `.json` report file.
+
+`params`: `org` / `orgs` exactly as `catalog_publish` (folder inputs; unmapped footage, or a
+mapping that disagrees with the record's org, is **held**); `frames` (per record, default 4,
+0-8; 0 = text only); `probes` (up to 10 query texts, ranked against every record in scope by
+cosine similarity in the note and the report).
+
+- **Input per record**: the text surface (title, caption, keywords, other facets, flat tags,
+  then the folder as context) and, for videos and photos, a plain-text description of
+  `frames` frames sampled from the record's own media by the describer (a clip: inside its
+  own range of the parent's file, never the whole take). The model is text-in, so the frames
+  enter through that description: `search_document: <text> Visual: <description>`; queries
+  are embedded as `search_query: <text>`. A record with no usable text and no readable media
+  is **held** and named, never embedded from nothing.
+- **Current = skipped**: the stored `embedding.model_id` is `nomic-embed-text:v1.5@<digest>`
+  (the exact pulled weights) and the input hash (text surface, media identity, frame count,
+  describer, model id) matches. The full provenance (`model_id`, `model_version`, `dims`,
+  `input_hash`, `generated_at`, `source_ref` = the card) is kept in the runner's
+  `<state_dir>/embeddings.json` (the backbone's `embedding` object is closed to
+  `{model_id, dims, vector}`). Re-runs write nothing for current records; a stale record is
+  re-written in place (same id), never duplicated.
+- **Write**: `PUT /media/assets` with the record as read plus `embedding`. A refusal naming the
+  embedding stops the job (`needs_david`): no shadow field is ever written.
+- **Publish time**: `catalog_publish` and `clip_segment` embed each record they publish the
+  same way (`params.embed` default true, `embed_frames` default 4, `embed_describer` default
+  `muse-glimmer:30b`), so new assets and clips land with their embedding.
+- **Note/report**: model + dims, records scanned, embedded, skipped-current, held (with
+  reasons), failed, wall time, and the probe rankings.
+
 ## What the runner writes
 
 | what | call |
@@ -197,6 +234,7 @@ No `needs_review`, `merge_ready` or `going_live`: a local job has no PR and no g
 | heartbeat | `PUT /system/status/ultron-runner` (`state`: `idle` / `working` / `paused-by-sleep`) |
 | media assets (`catalog_publish`) | `GET /records/mas_<24 hex>`, `PUT /media/assets` (body names its `content_hash`) |
 | media clips (`clip_segment`) | `GET /records/mas_<24 hex>` (the parent), `PUT /media/assets` (body names `parent_asset_id` + range, no `content_hash`) |
+| embeddings (`embed_assets`, and `catalog_publish` / `clip_segment` at publish time) | `GET /records/mas_<24 hex>`, `PUT /media/assets` (the same record with its `embedding` set) |
 
 It reads only `GET /me` and `GET /tasks?domain=<its domain>&status=dispatched|in_progress`
 (and keeps only `task.local_job` + `local-ultron` cards from that). The client refuses any other

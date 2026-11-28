@@ -376,3 +376,24 @@ def test_between_two_tagged_records_the_newer_file_wins(run, raw) -> None:
     )  # fmt: skip
     _, _, report = run(orgs=ORGS)
     assert report["totals"]["failed"] == 0 and report["totals"]["created"] == 3
+
+
+def test_fresh_publish_lands_with_its_embedding(run) -> None:
+    bb, note, report = run(orgs=ORGS)
+    docs = list(bb.assets.values())
+    assert docs
+    for doc in docs:
+        e = doc["data"]["embedding"]
+        assert e["model_id"].startswith("nomic-embed-text:v1.5@") and e["dims"] == 768
+        assert len(e["vector"]) == 768  # landed with it: no null backlog
+    before = json.loads(json.dumps(bb.assets))
+    assert "Embeddings (nomic-embed-text:v1.5@" in note and "768 dims" in note
+    _, note, report = run("t2", orgs=ORGS)
+    marks = {i["embedding"] for i in report["items"] if "embedding" in i}
+    assert marks == {"current"} and bb.assets == before
+
+
+def test_publish_with_embed_false_leaves_the_embedding_null(run) -> None:
+    bb, note, _ = run(orgs=ORGS, embed=False)
+    assert all(d["data"]["embedding"] is None for d in bb.assets.values())
+    assert "Embeddings (" not in note

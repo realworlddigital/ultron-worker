@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .. import embedding as emb
 from ..backbone import BackboneError, BackboneUnavailable
 from ..catalog import (
     _CATALOG_LOCK,
@@ -43,6 +44,7 @@ from ..media import MediaRoots, _parts, _tagged, is_absolute, read_index
 from . import register
 from .base import (
     KEY_MAX,
+    SCRATCH_DIR,
     ItemFailed,
     JobContext,
     JobError,
@@ -105,6 +107,7 @@ class CatalogPublish(JobKind):
             if ctx.media_roots.relativize(p) is None:
                 raise JobError(f"input {raw!r} is not under a named media root")
         _orgs(spec, ctx)
+        embed_settings(spec)
         if getattr(ctx, "backbone", None) is None:
             raise JobError("catalog_publish needs the runner's backbone client")
 
@@ -223,7 +226,7 @@ class CatalogPublish(JobKind):
                 result["held"] = f"org {org!r} is not a backbone org; supply params.orgs"
                 return result
             body = _asset(rec, path, content_hash, technical, org, ctx)
-            result.update(_upsert(body, ctx))
+            result.update(_upsert(body, ctx, _embedder(spec, ctx, path)))
             return result
         finally:
             if item.payload.get("last") or _pending_count(ctx, index) >= WRITEBACK_EVERY:
@@ -295,6 +298,15 @@ class CatalogPublish(JobKind):
             f"{len(hashes)} distinct asset(s) in the backbone"
         ]
         lines += [f"- {folder}: {_counts(c)}" for folder, c in folders.items()]
+        marks = [res.get("embedding") for _, res in results if res.get("embedding")]
+        if marks:
+            held = [f"{i.label} ({r['embedding_held']})" for i, r in results
+                    if r.get("embedding") == "held"]  # fmt: skip
+            lines.append(
+                f"Embeddings ({ctx.cache.get('embed.model_id', emb.MODEL)}, {emb.DIMS} dims): "
+                f"{marks.count('embedded')} embedded, {marks.count('current')} current, "
+                f"{len(held)} held" + (": " + "; ".join(held[:NAMED_MAX]) if held else "")
+            )
         lines += [f"Plan: {n}" for n in ctx.cache.get(PLAN_CACHE, {}).get("notes", [])]
         for key, what in (
             ("failed", "Not published (failed)"),
@@ -634,25 +646,35 @@ def _stale(stamp: Any) -> bool:
     return datetime.now(UTC) - when > REVERIFY_AFTER
 
 
-def _upsert(body: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
-    """Create, update or skip one asset. A backbone outage parks the job (retryable; every
-    entry before this one is checkpointed); a refused key stops it; any other refusal fails
-    just this entry."""
+def _upsert(body: dict[str, Any], ctx: JobContext, embedder: Any = None) -> dict[str, Any]:
+    """Create, update or skip one asset, with its embedding when ``embedder`` is given. A
+    backbone outage parks the job (retryable; every entry before this one is checkpointed); a
+    refused key or a refused embedding shape stops it; any other refusal fails just this
+    entry."""
     bb = ctx.backbone
     aid = asset_id(body["content_hash"])
     try:
         with ctx.timing.phase("backbone"):
             cur = bb.media_asset(aid)
-            if cur is None:
-                bb.put_media_asset(body)
-                return {"outcome": "created", "asset_id": aid}
+        data: dict[str, Any] | None = None
+        version = None
+        if cur is None:
+            target, notes = dict(body), {}
+        else:
             data, version = cur.get("data") or {}, cur.get("version")
             if data.get("content_hash") != body["content_hash"]:
                 raise ItemFailed(f"records/{aid} holds another content_hash")
-            merged, notes = _merge(data, body)
-            if merged == data:
-                return {"outcome": "skipped", "asset_id": aid, **notes}
-            res = bb.put_media_asset(merged)
+            target, notes = _merge(data, body)
+        embedded = embedder(aid, target) if embedder is not None else {}
+        stamp = embedded.pop("stamp", None)
+        if data is not None and target == data:
+            return {"outcome": "skipped", "asset_id": aid, **notes, **embedded}
+        with ctx.timing.phase("backbone"):
+            res = bb.put_media_asset(target)
+        if stamp:
+            emb.remember(ctx, aid, stamp)
+        if data is None:
+            return {"outcome": "created", "asset_id": aid, **embedded}
     except BackboneUnavailable as exc:
         for index in list(ctx.cache.get(PENDING_CACHE, {})):
             _flush(ctx, Path(index))
@@ -664,12 +686,58 @@ def _upsert(body: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
     except BackboneError as exc:
         if exc.status in (401, 403):
             raise JobError(f"backbone refused the runner's key for media assets: {exc}") from exc
+        if emb.rejected(exc):
+            raise JobError(f"the records API rejected the embedding field shape ({exc})") from exc
         raise ItemFailed(str(exc)) from exc
     written = ((res or {}).get("doc") or {}).get("version")
-    result = {"outcome": "updated", "asset_id": aid, **notes}
+    result = {"outcome": "updated", "asset_id": aid, **notes, **embedded}
     if isinstance(version, int) and isinstance(written, int) and written != version + 1:
         result["conflict"] = True
     return result
+
+
+def embed_settings(spec: JobSpec) -> tuple[bool, int, str]:
+    """``params.embed`` (default true), ``params.embed_frames``, ``params.embed_describer``:
+    whether and how a publishing job embeds what it publishes (``ultron_worker.embedding``)."""
+    on = spec.params.get("embed", True)
+    n = spec.params.get("embed_frames", emb.FRAMES)
+    describer = spec.params.get("embed_describer", emb.DESCRIBER)
+    if not isinstance(on, bool):
+        raise JobError("params.embed must be true or false")
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= emb.FRAMES_MAX:
+        raise JobError(f"params.embed_frames must be an integer 0-{emb.FRAMES_MAX}")
+    if not isinstance(describer, str) or not describer.strip():
+        raise JobError("params.embed_describer must be an Ollama vision model tag")
+    return on, n, describer
+
+
+def _embedder(spec: JobSpec, ctx: JobContext, path: Path) -> Any:
+    """Embeds the record being published from ``path`` into ``data`` (in place) unless its
+    embedding is current; returns what to note on the entry (and the ledger stamp)."""
+    on, n, describer = embed_settings(spec)
+    if not on:
+        return None
+
+    def run(aid: str, data: dict[str, Any]) -> dict[str, Any]:
+        scratch = ctx.work_dir / SCRATCH_DIR / f"embed_{aid}"
+        kind = str(data.get("kind"))
+        frames = (
+            (lambda: emb.asset_frames(path, kind, scratch, n, ctx))
+            if emb.frames_for(kind) and n
+            else None
+        )
+        try:
+            got = emb.ensure(ctx, aid, data, frames, describer=describer, n_frames=n)
+        except emb.Held as exc:
+            return {"embedding": "held", "embedding_held": str(exc)}
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if got["outcome"] == "current":
+            return {"embedding": "current"}
+        data["embedding"] = got["embedding"]
+        return {"embedding": "embedded", "stamp": got["stamp"]}
+
+    return run
 
 
 # ---- local write-back ----------------------------------------------------------------
