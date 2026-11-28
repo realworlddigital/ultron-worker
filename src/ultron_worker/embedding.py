@@ -121,6 +121,12 @@ def input_hash(data: dict[str, Any], mid: str, *, frames: int, describer: str,
     return "sha256:" + hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
+def clip_record_id(parent_asset_id: str, start: float, end: float) -> str:
+    """The backbone's id for a clip (``media_catalog.clip_record_id``): parent + range."""
+    key = f"clip:{parent_asset_id}:{float(start):.3f}:{float(end):.3f}"
+    return "mas_" + hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
 # ---- ledger --------------------------------------------------------------------------
 def ledger_path(ctx: JobContext) -> Path:
     """Runner-wide (not per card): ``<state_dir>/embeddings.json``."""
@@ -246,12 +252,19 @@ def ensure(
             visual = describe(ctx, describer, shots, what)
         elif unreadable is None:
             unreadable = "no frames could be extracted"
+    if media and not visual:
+        # embedded from text alone: not current for the visual input, so a later run whose
+        # frames can be read embeds it again
+        ihash = input_hash(data, mid, frames=n_frames, describer=describer, media=False)
     if not usable and not visual:
         why = "no usable text (title/caption/tags)"
         why += f" and media unreadable ({unreadable})" if media else " and no visual media"
         raise Held(why)
     doc = DOC_PREFIX + " ".join(p for p in (text, f"Visual: {visual}" if visual else "") if p)
     vector = _embed(ctx, doc[: TEXT_MAX + VISUAL_MAX + 64])
+    old = data.get("embedding")
+    if isinstance(old, dict) and old.get("model_id") == mid and old.get("vector") == vector:
+        return {"outcome": "current", "embedding": old, "input_hash": ihash}
     stamp = {"model_id": mid, "model_version": mid.split("@", 1)[1], "dims": DIMS,
              "input_hash": ihash, "generated_at": now(), "source_ref": ctx.task_id}  # fmt: skip
     field = {"model_id": mid, "dims": DIMS, "vector": vector,

@@ -215,11 +215,11 @@ cosine similarity in the note and the report).
   `input_hash`, `generated_at`, `source_ref` = the card) is kept in the runner's
   `<state_dir>/embeddings.json` (the backbone's `embedding` object is closed to
   `{model_id, dims, vector}`). Re-runs write nothing for current records; a stale record is
-  re-written in place (same id), never duplicated.
+  re-written in place (same id), never duplicated. A record embedded from text alone because its media could not be read (or its file's size no longer matches the published asset) is not current for its frames: later runs try them again, and write only if the vector changes.
 - **Write**: `PUT /media/assets` with the record as read plus `embedding`. A refusal naming the
   embedding stops the job (`needs_david`): no shadow field is ever written.
 - **Publish time**: `catalog_publish` and `clip_segment` embed each record they publish the
-  same way (`params.embed` default true, `embed_frames` default 4, `embed_describer` default
+  same way (`params.embed` default true; with it false a re-published clip keeps the vector it has, `embed_frames` default 4, `embed_describer` default
   `muse-glimmer:30b`), so new assets and clips land with their embedding.
 - **Note/report**: model + dims, records scanned, embedded, skipped-current, held (with
   reasons), failed, wall time, and the probe rankings.

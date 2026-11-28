@@ -21,7 +21,7 @@
         "budget_minutes": {"type": "number", "exclusiveMinimum": 0, "maximum": 10080, "description": "Per-job wall-clock budget (active time; sleep doesn't count). Set per card; hours/overnight are normal."},
         "params": {"type": "object", "description": "Kind-specific options (prompt, max_tags, video_frames, language, ...)."}
       },
-      "allOf": [{"if": {"properties": {"kind": {"enum": ["folder_inventory", "catalog_publish", "clip_segment"]}}}, "else": {"required": ["model"]}}],
+      "allOf": [{"if": {"properties": {"kind": {"enum": ["folder_inventory", "catalog_publish", "clip_segment", "embed_assets"]}}}, "else": {"required": ["model"]}}],
       "additionalProperties": false
     }
   },

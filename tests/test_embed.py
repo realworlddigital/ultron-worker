@@ -238,3 +238,48 @@ def test_query_and_documents_share_the_model() -> None:
     assert emb.QUERY_PREFIX == "search_query: " and emb.DOC_PREFIX == "search_document: "
     assert asset_id("sha256:" + "1" * 64).startswith("mas_")
     assert Path(emb.__file__).name == "embedding.py"
+
+
+def test_text_only_fallback_re_embeds_once_frames_are_readable(env) -> None:
+    aid = next(iter(_natick(env.bb)))
+    env.bb.assets[aid]["data"]["locations"][0]["status"] = "missing"
+    _, report = env.run("embed_assets", inputs=[aid])
+    assert report["records"][0]["visual"] is False
+    env.bb.assets[aid]["data"]["locations"][0]["status"] = "verified"
+    _, report = env.run("embed_assets", "t2", inputs=[aid])
+    assert report["totals"]["embedded"] == 1 and report["records"][0]["visual"] is True
+    _, report = env.run("embed_assets", "t3", inputs=[aid])
+    assert report["totals"]["current"] == 1
+
+
+def test_replaced_file_is_not_described_onto_the_asset(env) -> None:
+    aid = next(iter(_natick(env.bb)))
+    env.bb.assets[aid]["data"]["technical"]["size_bytes"] = 1
+    _, report = env.run("embed_assets", inputs=[aid])
+    row = report["records"][0]
+    assert row["visual"] is False and "file changed" in row["unreadable"]
+    assert not _describes(env.ollama)
+
+
+def test_report_never_replaces_a_registered_index(env, raw) -> None:  # noqa: F811
+    idx = raw / NATICK / "index.json"
+    idx.write_text("[]")
+    toc = raw / "_index" / "catalog.jsonl"
+    toc.parent.mkdir(exist_ok=True)
+    entry = {"root": ROOT, "folder": NATICK, "index": f"{NATICK}/index.json"}
+    toc.write_text((toc.read_text() if toc.exists() else "") + json.dumps(entry) + "\n")
+    aid = next(iter(_natick(env.bb)))
+    env.bb.add("t1", kind="embed_assets", model=None, inputs=[aid], output=str(idx), params={})
+    env.runner.tick()
+    assert env.bb.tasks["t1"]["status"] == "needs_david"
+    assert idx.read_text() == "[]"
+
+
+def test_clip_segment_embed_false_keeps_existing_clip_vectors(env) -> None:
+    env.run("clip_segment", model="muse-glimmer:30b", orgs=ORGS)
+    before = {k: d["data"]["embedding"] for k, d in env.bb.assets.items()
+              if d["data"].get("parent_asset_id")}  # fmt: skip
+    env.run("clip_segment", "t2", model="muse-glimmer:30b", orgs=ORGS, embed=False)
+    after = {k: d["data"]["embedding"] for k, d in env.bb.assets.items()
+             if d["data"].get("parent_asset_id")}  # fmt: skip
+    assert before and after == before

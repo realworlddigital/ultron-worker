@@ -729,6 +729,11 @@ def _embed_clip(
     ``params.embed`` false, or held for having nothing to embed)."""
     on, n, describer = embed_settings(spec)
     if not on:
+        # the PUT replaces the clip: keep a vector it already has
+        cid = emb.clip_record_id(body["parent_asset_id"], seg["start"], seg["end"])
+        kept = ((_read(ctx, cid) or {}).get("data") or {}).get("embedding")
+        if kept:
+            body["embedding"] = kept
         return None
     seg_scratch = scratch / f"embed_{seg['start']:.2f}"
     frames = (lambda: _frames(source(), seg, seg_scratch, n, ctx)) if n else None

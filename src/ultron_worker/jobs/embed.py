@@ -117,6 +117,10 @@ class EmbedAssets(JobKind):
         orgs = _orgs(spec, ctx)
         items: dict[str, WorkItem] = {}
         notes: list[str] = []
+        out_path = ctx.allowed(spec.output, what="output target")
+        where = roots.relativize(out_path)
+        if where and any(_same(i) == _same(out_path) for i in _indexes(where[0], "", ctx)):
+            raise JobError(f"output target {spec.output!r} is a folder index it would replace")
         for raw in spec.inputs:
             if ASSET_ID.fullmatch(raw):
                 items.setdefault(raw, WorkItem(key=raw, label=raw, payload={"asset_id": raw}))
@@ -336,6 +340,9 @@ def _sampler(ctx: JobContext, data: dict[str, Any], payload: dict[str, Any], scr
         path = ctx.allowed(where, what="media file") if where else None
         if path is None or not path.is_file():
             raise ItemFailed("file missing on disk")
+        size = (source.get("technical") or {}).get("size_bytes")
+        if isinstance(size, int) and size != path.stat().st_size:
+            raise ItemFailed("file changed since it was published (size differs)")
         if clip:
             return emb.clip_frames(path, float(data["range_start_sec"]),
                                    float(data["range_end_sec"]), scratch, n, ctx)  # fmt: skip
