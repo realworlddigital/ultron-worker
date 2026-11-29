@@ -303,3 +303,21 @@ def test_lost_ledger_is_rebuilt_without_rewriting_records(env) -> None:
     calls = len(env.ollama.calls)
     env.run("embed_assets", "t3", orgs=ORGS)
     assert len(env.ollama.calls) == calls  # current again from the rebuilt ledger
+
+
+def test_late_transcript_reembeds_once(env) -> None:
+    env.run("embed_assets", orgs=ORGS)
+    aid = next(iter(_natick(env.bb)))
+    env.bb.assets[aid]["data"]["transcript"] = {
+        "text": "The anatomy of the spine",
+        "segments": [{"start_s": 713, "end_s": 715, "text": "The anatomy of the spine"}],
+        "model_id": "faster-whisper:small",
+        "generated_at": "2026-11-29T00:00:00Z",
+    }
+    _, report = env.run("embed_assets", "late", orgs=ORGS)
+    assert report["totals"]["embedded"] == 1 and report["totals"]["current"] == 2
+    assert any("Transcript: The anatomy of the spine" in str(c) for c in env.ollama.calls)
+    calls = len(env.ollama.calls)
+    _, report = env.run("embed_assets", "replay", orgs=ORGS)
+    assert report["totals"]["current"] == 3
+    assert len(env.ollama.calls) == calls

@@ -83,6 +83,13 @@ def _words(value: Any) -> list[str]:
     return [" ".join(str(v).split()) for v in vals if isinstance(v, str | int | float) and str(v)]
 
 
+def transcript_text(data: dict[str, Any]) -> str | None:
+    transcript = data.get("transcript")
+    if not isinstance(transcript, dict):
+        return None
+    return " ".join(" ".join(_words(transcript.get("text"))).split())
+
+
 def text_surface(data: dict[str, Any]) -> tuple[str, bool]:
     """The record's title/caption/tags as one passage, and whether any of it is usable
     (a folder name alone is context, not content)."""
@@ -102,7 +109,13 @@ def text_surface(data: dict[str, Any]) -> tuple[str, bool]:
     usable = bool(parts)
     if folder := _words(s.get("folder")):
         parts.append(f"Folder: {folder[0]}.")
-    return " ".join(parts)[:TEXT_MAX], usable
+    base = " ".join(parts)
+    if spoken := transcript_text(data):
+        # Reserve room even when a record is already saturated with metadata.
+        base = base[: TEXT_MAX // 2]
+        label = " Transcript: " if base else "Transcript: "
+        return (base + label + spoken)[:TEXT_MAX], True
+    return base[:TEXT_MAX], usable
 
 
 def media_key(data: dict[str, Any]) -> str:
@@ -118,6 +131,9 @@ def input_hash(data: dict[str, Any], mid: str, *, frames: int, describer: str,
     key = {"v": INPUT_VERSION, "model": mid, "text": text, "kind": data.get("kind"),
            "media": media_key(data) if media else None,
            "frames": frames if media else 0, "describer": describer if media else None}  # fmt: skip
+    if (spoken := transcript_text(data)) is not None:
+        # Includes the empty result and text beyond the embedding model's character budget.
+        key["transcript"] = hashlib.sha256(spoken.encode()).hexdigest()
     return "sha256:" + hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
