@@ -1,6 +1,6 @@
 """catalog_publish: publish the NAS-side catalog into the backbone as ``record.media_asset``.
 
-Model-free. The inputs are media folders (absolute or ``ROOT/relative``); the root's TOC
+Optionally transcribes locally. Inputs are media folders (absolute or ``ROOT/relative``). The TOC
 (``<root>/_index/catalog.jsonl``) names the folder indexes (``tags.jsonl``) under each input,
 and every tagged record in them is one work item, so the runner checkpoints per entry and a
 parked job resumes where it stopped. Per entry:
@@ -55,6 +55,7 @@ from .base import (
     WorkItem,
     atomic_write_text,
 )
+from .transcribe import available, catalog_transcript
 from .vision import FRAME_TIMEOUT, IMAGE_EXTS, VIDEO_EXTS
 
 STORAGE_ID = "nas-main"
@@ -108,6 +109,12 @@ class CatalogPublish(JobKind):
                 raise JobError(f"input {raw!r} is not under a named media root")
         _orgs(spec, ctx)
         embed_settings(spec)
+        model = spec.params.get("transcription_model")
+        if model is not None:
+            if not isinstance(model, str) or not model.strip() or len(model) > 85:
+                raise JobError("transcription_model must be a non-empty Whisper model name")
+            if not available():
+                raise JobError("install ultron-worker[transcribe] to enable catalog transcription")
         if getattr(ctx, "backbone", None) is None:
             raise JobError("catalog_publish needs the runner's backbone client")
 
@@ -226,7 +233,16 @@ class CatalogPublish(JobKind):
                 result["held"] = f"org {org!r} is not a backbone org; supply params.orgs"
                 return result
             body = _asset(rec, path, content_hash, technical, org, ctx)
-            result.update(_upsert(body, ctx, _embedder(spec, ctx, path)))
+            result.update(
+                _upsert(
+                    body,
+                    ctx,
+                    path,
+                    stamp,
+                    spec.params.get("transcription_model"),
+                    _embedder(spec, ctx, path),
+                )
+            )
             return result
         finally:
             if item.payload.get("last") or _pending_count(ctx, index) >= WRITEBACK_EVERY:
@@ -605,6 +621,8 @@ def _merge(cur: dict[str, Any], ours: dict[str, Any]) -> tuple[dict[str, Any], d
     org and provenance stay as first published. Replaying the same entry changes nothing."""
     out = json.loads(json.dumps(cur))
     notes: dict[str, Any] = {}
+    if out.get("transcript") is None and "transcript" in ours:
+        out["transcript"] = ours["transcript"]
     tags = out.setdefault("tags", {"structured": {}, "flat": []})
     structured = tags.setdefault("structured", {})
     for key, value in ours["tags"]["structured"].items():
@@ -646,35 +664,53 @@ def _stale(stamp: Any) -> bool:
     return datetime.now(UTC) - when > REVERIFY_AFTER
 
 
-def _upsert(body: dict[str, Any], ctx: JobContext, embedder: Any = None) -> dict[str, Any]:
-    """Create, update or skip one asset, with its embedding when ``embedder`` is given. A
-    backbone outage parks the job (retryable; every entry before this one is checkpointed); a
-    refused key or a refused embedding shape stops it; any other refusal fails just this
-    entry."""
+def _upsert(
+    body: dict[str, Any],
+    ctx: JobContext,
+    path: Path,
+    stamp: dict[str, Any],
+    model: str | None,
+    embedder: Any = None,
+) -> dict[str, Any]:
+    """Create, update or skip one asset, transcribing it first when ``model`` is given and
+    embedding it when ``embedder`` is given. A backbone outage parks the job (retryable; every
+    entry before this one is checkpointed); a refused key or a refused embedding shape stops it;
+    any other refusal fails just this entry."""
     bb = ctx.backbone
     aid = asset_id(body["content_hash"])
     try:
         with ctx.timing.phase("backbone"):
             cur = bb.media_asset(aid)
+        prior = (cur or {}).get("data") or {}
+        if cur is not None and prior.get("content_hash") != body["content_hash"]:
+            raise ItemFailed(f"records/{aid} holds another content_hash")
+        if model and body["kind"] in ("video", "audio") and prior.get("transcript") is None:
+            body["transcript"] = catalog_transcript(path, model, ctx)
+            if stamp != file_stamp(path):
+                raise ItemFailed("file changed during transcription; re-tag before publishing")
+            # A decoding pass may take minutes. Refresh before merging other writers' metadata.
+            with ctx.timing.phase("backbone"):
+                cur = bb.media_asset(aid)
         data: dict[str, Any] | None = None
         version = None
         if cur is None:
-            target, notes = dict(body), {}
+            target, notes = dict(body), {"has_transcript": "transcript" in body}
         else:
             data, version = cur.get("data") or {}, cur.get("version")
             if data.get("content_hash") != body["content_hash"]:
                 raise ItemFailed(f"records/{aid} holds another content_hash")
             target, notes = _merge(data, body)
+            notes["has_transcript"] = target.get("transcript") is not None
         embedded = embedder(aid, target) if embedder is not None else {}
-        stamp = embedded.pop("stamp", None)
+        emb_stamp = embedded.pop("stamp", None)
         if data is not None and target == data:
             return {"outcome": "skipped", "asset_id": aid, **notes, **embedded}
         with ctx.timing.phase("backbone"):
             res = bb.put_media_asset(target)
-        if stamp:
-            emb.remember(ctx, aid, stamp)
+        if emb_stamp:
+            emb.remember(ctx, aid, emb_stamp)
         if data is None:
-            return {"outcome": "created", "asset_id": aid, **embedded}
+            return {"outcome": "created", "asset_id": aid, **notes, **embedded}
     except BackboneUnavailable as exc:
         for index in list(ctx.cache.get(PENDING_CACHE, {})):
             _flush(ctx, Path(index))

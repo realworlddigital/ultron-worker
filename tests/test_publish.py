@@ -397,3 +397,39 @@ def test_publish_with_embed_false_leaves_the_embedding_null(run) -> None:
     bb, note, _ = run(orgs=ORGS, embed=False)
     assert all(d["data"]["embedding"] is None for d in bb.assets.values())
     assert "Embeddings (" not in note
+
+
+def test_backfill_transcribes_only_missing_audio_or_video(run, monkeypatch):
+    seen = []
+    transcript = {
+        "text": "Keep this moment.",
+        "segments": [
+            {
+                "start_s": 710.2,
+                "end_s": 711.4,
+                "text": "Keep this moment.",
+                "words": [{"start_s": 710.2, "end_s": 710.5, "text": "Keep"}],
+            }
+        ],
+        "generated_at": "2026-11-29T00:00:00Z",
+        "model_id": "faster-whisper:small",
+    }
+    monkeypatch.setattr(publish, "available", lambda: True)
+
+    def decode(path, model, ctx):
+        assert model == "small"
+        seen.append(path.name)
+        return transcript if path.name == "C001.MP4" else transcript | {"text": "", "segments": []}
+
+    monkeypatch.setattr(publish, "catalog_transcript", decode)
+    bb, _, _ = run(orgs=ORGS)
+    bb, _, report = run("backfill", orgs=ORGS, transcription_model="small")
+    assert sorted(seen) == ["C001.MP4", "C002.mov"]
+    assert len(bb.assets) == 3 and report["totals"]["updated"] == 2
+    aid = asset_id(_sha(CLIP))
+    assert bb.media_asset(aid)["data"]["transcript"] == transcript
+    assert "transcript" not in bb.media_asset(asset_id(_sha(PNG)))["data"]
+    versions = {k: v["version"] for k, v in bb.assets.items()}
+    bb, _, report = run("replay", orgs=ORGS, transcription_model="small")
+    assert len(seen) == 2 and report["totals"]["updated"] == 0
+    assert {k: v["version"] for k, v in bb.assets.items()} == versions

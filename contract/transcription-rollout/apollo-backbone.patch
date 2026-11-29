@@ -1,0 +1,100 @@
+diff --git a/api/src/backbone_api/media_catalog.py b/api/src/backbone_api/media_catalog.py
+index dbf22fc..cb435e4 100644
+--- a/api/src/backbone_api/media_catalog.py
++++ b/api/src/backbone_api/media_catalog.py
+@@ -210,6 +210,8 @@ class MediaCatalog:
+                                         "org": data.get("org"), "kind": data.get("kind")}
+             if cur.data.get("content_hash") != content_hash:
+                 raise HTTPException(409, f"records/{doc_id} holds another content_hash")
++            if "transcript" not in data and "transcript" in cur.data:
++                data["transcript"] = cur.data["transcript"]
+             self._check_clips_still_fit(doc_id, cur.data, data)
+             prov["ingested_by"] = cur.data["provenance"]["ingested_by"]
+             prov["ingested_at"] = cur.data["provenance"]["ingested_at"]
+diff --git a/api/src/backbone_api/schemas/record.media_asset.json b/api/src/backbone_api/schemas/record.media_asset.json
+index a9fed31..29c6510 100644
+--- a/api/src/backbone_api/schemas/record.media_asset.json
++++ b/api/src/backbone_api/schemas/record.media_asset.json
+@@ -91,6 +91,31 @@
+         "additionalProperties": false
+       }
+     },
++    "transcript": {
++      "type": "object",
++      "required": ["text", "segments", "model_id", "generated_at"],
++      "description": "Local speech transcript. Timestamps are in seconds from the source start; an empty transcript means the source was checked and has no recognized speech.",
++      "properties": {
++        "text": {"type": "string"},
++        "model_id": {"type": "string", "minLength": 1, "maxLength": 100},
++        "generated_at": {"type": "string", "format": "date-time"},
++        "segments": {
++          "type": "array",
++          "items": {
++            "type": "object",
++            "required": ["start_s", "end_s", "text"],
++            "properties": {
++              "start_s": {"type": "number", "minimum": 0},
++              "end_s": {"type": "number", "minimum": 0},
++              "text": {"type": "string", "minLength": 1},
++              "words": {"type": "array", "items": {"$ref": "#/$defs/transcript_word"}}
++            },
++            "additionalProperties": false
++          }
++        }
++      },
++      "additionalProperties": false
++    },
+     "embedding": {
+       "type": ["object", "null"],
+       "required": ["model_id", "dims", "vector"],
+@@ -102,5 +127,17 @@
+       "additionalProperties": false
+     }
+   },
+-  "additionalProperties": false
++  "additionalProperties": false,
++  "$defs": {
++    "transcript_word": {
++      "type": "object",
++      "required": ["start_s", "end_s", "text"],
++      "properties": {
++        "start_s": {"type": "number", "minimum": 0},
++        "end_s": {"type": "number", "minimum": 0},
++        "text": {"type": "string", "minLength": 1}
++      },
++      "additionalProperties": false
++    }
++  }
+ }
+diff --git a/api/tests/test_media_catalog.py b/api/tests/test_media_catalog.py
+index bbcda51..687c601 100644
+--- a/api/tests/test_media_catalog.py
++++ b/api/tests/test_media_catalog.py
+@@ -727,3 +727,27 @@ def test_stage_ranged_oversize_asset_uses_the_existing_nas_cut_instruction(w: An
+                    {aid: {**rng, "range_end_sec": 10}}, {"other": rng}):
+         refused = w["call"]("POST", path, "shuna", json={**body, "time_ranges": ranges})
+         assert refused.status_code == 422, refused.text
++
++
++def test_transcript_backfill_is_visible_and_preserved(w: Any) -> None:
++    initial = _put(w).json()["doc"]
++    transcript = {
++        "text": "The spine",
++        "segments": [{
++            "start_s": 713.0, "end_s": 714.0, "text": "The spine",
++            "words": [{"start_s": 713.2, "end_s": 713.9, "text": "spine"}],
++        }],
++        "model_id": "faster-whisper:small", "generated_at": "2026-11-29T00:00:00Z",
++    }
++    invalid = _put(w, transcript={**transcript, "segments": [{"start_s": -1}]})
++    assert invalid.status_code == 422
++    updated = _put(w, transcript=transcript)
++    assert updated.status_code == 200, updated.text
++    assert updated.json()["doc"]["id"] == initial["id"]
++    assert _put(w, transcript=transcript).json()["replayed"]
++    assert _put(w, rights="needs_check").json()["doc"]["data"]["transcript"] == transcript
++    got = w["call"]("GET", f"/records/{initial['id']}", "shuna")
++    assert got.json()["data"]["transcript"] == transcript
++    search = w["call"]("GET", "/media/assets", "shuna",
++                       params={"org": "guild_hall", "rights": "needs_check"})
++    assert search.json()["items"][0]["data"]["transcript"] == transcript
