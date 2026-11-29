@@ -68,6 +68,14 @@ never derived from a root or folder name. With neither, the org is `unassigned`;
 `record.media_asset` schema has no `unassigned` org, so those entries are **held**: hashed, not
 published, counted and named in the note.
 
+Set `params.transcription_model` (for example `small`) on the normal publish job for
+watcher or `vision_tag` indexes to add speech-to-text before publication. Install the
+`transcribe` extra on the Surface first. Model weights may download once. Decoding uses
+local CPU int8 inference and sends no media to a transcription service. Catalog timestamps
+are source-relative seconds. Existing transcripts, including empty results for silent media,
+are skipped. Images are not transcribed. Decode failures appear in the publish report and
+can be retried with a fresh job. Omit the parameter to publish without transcription.
+
 ```json
 {"title": "Publish NATICK to the media catalog", "owner": "apollo", "executor": "local-ultron",
  "job": {"kind": "catalog_publish", "inputs": ["GUILD-RAW-Media/Guild Hall/2026-10-GH NATICK"],
