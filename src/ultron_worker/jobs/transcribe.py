@@ -51,6 +51,59 @@ def available() -> bool:
     return importlib.util.find_spec("faster_whisper") is not None
 
 
+def catalog_transcript(path: Path, model_id: str, ctx: JobContext) -> dict[str, Any]:
+    """Decode locally, keeping all timing in the source asset's coordinate system."""
+    if ctx.stop.is_set():
+        raise JobStopped
+    key = f"catalog.whisper:{model_id}"
+    segments = []
+    try:
+        from av import open as open_media
+
+        with open_media(str(path)) as media:
+            has_audio = bool(media.streams.audio)
+    except Exception as exc:
+        raise ItemFailed(f"cannot inspect audio streams: {exc}") from exc
+    if has_audio:
+        if key not in ctx.cache:
+            try:
+                from faster_whisper import WhisperModel
+
+                ctx.cache[key] = WhisperModel(model_id, device="cpu", compute_type="int8")
+            except Exception as exc:
+                raise JobError(f"cannot load local Whisper model {model_id!r}: {exc}") from exc
+        try:
+            with ctx.phase("model"):
+                decoded, _ = ctx.cache[key].transcribe(
+                    str(path), vad_filter=True, word_timestamps=True
+                )
+                for seg in decoded:
+                    if ctx.stop.is_set():
+                        raise JobStopped
+                    if not (line := seg.text.strip()):
+                        continue
+                    entry: dict[str, Any] = {"start_s": seg.start, "end_s": seg.end, "text": line}
+                    if words := getattr(seg, "words", None):
+                        entry["words"] = [
+                            {"start_s": w.start, "end_s": w.end, "text": w.word.strip()}
+                            for w in words
+                            if w.word.strip()
+                        ]
+                    segments.append(entry)
+        except JobStopped:
+            raise
+        except Exception as exc:
+            raise ItemFailed(f"local transcription failed: {exc}") from exc
+    if ctx.stop.is_set():
+        raise JobStopped
+    return {
+        "text": " ".join(s["text"] for s in segments),
+        "segments": segments,
+        "model_id": f"faster-whisper:{model_id}",
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+
+
 class Transcribe(JobKind):
     name = "transcribe"
 
