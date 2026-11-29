@@ -51,6 +51,8 @@ class FakeBackbone(Backbone):
         self.assets_down = False  # only the media-asset routes are unreachable
         self.asset_down_after: int | None = None  # ...after this many more asset calls
         self.asset_reject: set[str] = set()  # content hashes the backbone answers 422 for
+        # record.media_asset.embedding as apollo-backbone's schema has it (a closed object)
+        self.embedding_fields = {"model_id", "dims", "vector"}
 
     def add(
         self,
@@ -143,6 +145,11 @@ class FakeBackbone(Backbone):
             if doc is None:
                 raise BackboneError(404, f"no records/{parts[1]}")
             return json.loads(json.dumps(doc))
+        emb = body.get("embedding")
+        if emb is not None and (not isinstance(emb, dict) or set(emb) - self.embedding_fields
+                                or not {"model_id", "dims", "vector"} <= set(emb)):  # fmt: skip
+            raise BackboneError(422, "record.media_asset invalid: embedding: Additional "
+                                "properties are not allowed")  # fmt: skip
         if "parent_asset_id" in body:
             return self._clip(body)
         content_hash = body["content_hash"]
@@ -297,7 +304,28 @@ class FakeOllama:
             if self.down:
                 raise OllamaUnavailable("down")
             self.calls.append({"model": model, "texts": texts})
+        if model == "nomic-embed-text:v1.5":
+            return [bag_of_words(t) for t in texts]
         return [[0.1, 0.2, float(len(t))] for t in texts]
+
+    def model_digest(self, model: str) -> str:
+        if self.down:
+            raise OllamaUnavailable("down")
+        return "0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f"
+
+
+def bag_of_words(text: str, dims: int = 768) -> list[float]:
+    """A deterministic stand-in embedding: hashed word counts (shared words -> similar)."""
+    import hashlib
+    import re
+
+    vec = [0.0] * dims
+    for word in re.findall(r"[a-z]{3,}", text.lower()):
+        if word in ("search", "document", "query"):
+            continue
+        vec[int(hashlib.md5(word.encode()).hexdigest(), 16) % dims] += 1.0
+    vec[0] += 0.01
+    return vec
 
 
 @pytest.fixture(autouse=True)

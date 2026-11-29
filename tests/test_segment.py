@@ -139,12 +139,24 @@ class Glimmer(FakeOllama):
             n = len(self.calls)
         if self.hook:
             self.hook(n, self.calls[-1])
+        if prompt.startswith("These images are frames"):
+            return "a presenter at a whiteboard explains the build to a small room"
         start, end = (float(x) for x in RANGE.search(prompt).groups())
         if 25 <= start < 35:
             return json.dumps({"usable": False, "reason": "setup, nobody talking"})
         return json.dumps({"usable": True, "reason": "presenter mid-sentence",
                            "caption": f"presenter explains the build at {start:.0f}s",
                            "tags": [f"part {start:.0f}", "whiteboard", "man"]})  # fmt: skip
+
+
+def _judged_calls(calls: list[dict]) -> list[dict]:
+    """The segment-judging calls (not the clip embeddings' describe/embed calls)."""
+    return [c for c in calls
+            if "prompt" in c and not c["prompt"].startswith("These images are frames")]  # fmt: skip
+
+
+def _judged(ollama) -> list[dict]:
+    return _judged_calls(ollama.calls)
 
 
 def _item_dir(call: dict) -> str:
@@ -224,8 +236,8 @@ def test_long_takes_become_range_tagged_clips(run, raw) -> None:
     head = f"{t['proposed']} segments proposed, {t['kept']} kept, 0 held"
     assert note.startswith(f"Ultron finished: Segmented 3 asset(s) into virtual clips: {head}")
     assert f"Clip ids created: {len(clips)}:" in note
-    assert all(c["model"] == "muse-glimmer:30b" for c in ollama.calls)
-    assert all(len(c["images"]) == 3 for c in ollama.calls)
+    assert all(c["model"] == "muse-glimmer:30b" for c in _judged(ollama))
+    assert all(len(c["images"]) == 3 for c in _judged(ollama))
 
 
 def test_rerun_upserts_and_never_duplicates(run) -> None:
@@ -246,7 +258,7 @@ def test_unmapped_folder_is_held_and_named_never_published(run) -> None:
     assert report["totals"]["held"] == 1
     assert f"Held, not segmented (no backbone org): 1: {ROOT}/{OTHER}/take.mp4" in note
     assert held[0]["parent_asset_id"] not in {c["parent_asset_id"] for c in _clips(bb).values()}
-    assert len({_item_dir(c) for c in ollama.calls}) == 2  # the held take never saw the model
+    assert len({_item_dir(c) for c in _judged(ollama)}) == 2  # the held take never saw the model
 
 
 def test_org_mapping_that_disagrees_with_the_parent_is_held(run) -> None:
@@ -266,6 +278,8 @@ def test_killed_and_resumed_job_does_not_resegment_finished_assets(run, monkeypa
     monkeypatch.setattr(segment, "_analyse", spy)
 
     def hook(n, call):
+        if call not in _judged_calls([call]):
+            return
         dirs = hook.dirs
         dirs.setdefault(_item_dir(call), 0)
         dirs[_item_dir(call)] += 1
@@ -275,11 +289,13 @@ def test_killed_and_resumed_job_does_not_resegment_finished_assets(run, monkeypa
     hook.dirs = {}
     bb, _, _, ollama = run(status="in_progress", orgs=ORGS, hook=hook)
     first, second = list(hook.dirs)
-    calls_before = len(ollama.calls)
+    calls_before = len(_judged(ollama))
     clips_before = len(_clips(bb))
     assert clips_before > 0  # the first asset's clips are published
 
     def count(n, call):
+        if call not in _judged_calls([call]):
+            return
         count.dirs[_item_dir(call)] = count.dirs.get(_item_dir(call), 0) + 1
 
     count.dirs = {}
@@ -289,7 +305,7 @@ def test_killed_and_resumed_job_does_not_resegment_finished_assets(run, monkeypa
     second_total = next(a["proposed"] for a in report["assets"] if a.get("proposed")
                         and a["path"].endswith("build.mp4"))  # fmt: skip
     assert count.dirs[second] == second_total - 1  # the segment judged before the kill isn't
-    assert len(ollama.calls) - calls_before == second_total - 1
+    assert len(_judged(ollama)) - calls_before == second_total - 1
     assert report["totals"]["created"] == len(_clips(bb)) and report["totals"]["failed"] == 0
 
 

@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .. import embedding as emb
 from ..backbone import BackboneError, BackboneUnavailable
 from ..catalog import file_stamp, has_stamp, stamp_matches
 from ..media import MediaRoots, _parts, read_index
@@ -67,6 +68,7 @@ from .publish import (
     _same,
     _under,
     asset_id,
+    embed_settings,
 )
 from .vision import (
     FILLER_TAGS,
@@ -151,6 +153,7 @@ class ClipSegment(JobKind):
             if ctx.media_roots.relativize(p) is None:
                 raise JobError(f"input {raw!r} is not under a named media root")
         _orgs(spec, ctx)
+        embed_settings(spec)
         _window(spec)
         if getattr(ctx, "backbone", None) is None:
             raise JobError("clip_segment needs the runner's backbone client")
@@ -324,7 +327,11 @@ class ClipSegment(JobKind):
                 _save_state(state_path, state)
             for seg in state["segments"]:
                 if seg.get("verdict") == "kept" and not seg.get("clip_id"):
-                    seg.update(_publish(_clip(aid, pdata, seg, model, ctx), ctx))
+                    body = _clip(aid, pdata, seg, model, ctx)
+                    stamp = _embed_clip(body, seg, source, scratch, spec, ctx)
+                    seg.update(_publish(body, ctx))
+                    if stamp and seg.get("clip_id"):
+                        emb.remember(ctx, seg["clip_id"], stamp)
                     _save_state(state_path, state)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -344,7 +351,7 @@ class ClipSegment(JobKind):
             "clips": [
                 {
                     k: s.get(k)
-                    for k in ("clip_id", "start", "end", "outcome", "caption", "error")
+                    for k in ("clip_id", "start", "end", "outcome", "caption", "embedding", "error")
                     if s.get(k) is not None
                 }
                 for s in kept
@@ -426,6 +433,13 @@ class ClipSegment(JobKind):
             f"{totals['updated']} updated, {totals['unchanged']} unchanged"
             + (f", {totals['clip_failed']} not published" if totals["clip_failed"] else "")
         )
+        marks = [str(c.get("embedding") or "") for _, r in results for c in r.get("clips", [])]
+        if any(marks):
+            head += (
+                f"; clip embeddings ({ctx.cache.get('embed.model_id', emb.MODEL)}, "
+                f"{emb.DIMS} dims): {marks.count('embedded')} embedded, "
+                f"{sum(m.startswith('held') for m in marks)} held"
+            )
         detail = [*lines, *(f"Plan: {n}" for n in ctx.cache.get("segment.plan", []))]
         for key, what, cap in (
             ("held", "Held, not segmented (no backbone org)", NAMED_MAX),
@@ -702,6 +716,39 @@ def _clip(
     }
 
 
+def _embed_clip(
+    body: dict[str, Any],
+    seg: dict[str, Any],
+    source: Any,
+    scratch: Path,
+    spec: JobSpec,
+    ctx: JobContext,
+) -> dict[str, Any] | None:
+    """Put the clip's embedding on ``body``: its own caption/tags plus frames sampled inside
+    its own range (never the whole take). Returns the ledger stamp, or None (not embedded:
+    ``params.embed`` false, or held for having nothing to embed)."""
+    on, n, describer = embed_settings(spec)
+    if not on:
+        # the PUT replaces the clip: keep a vector it already has
+        cid = emb.clip_record_id(body["parent_asset_id"], seg["start"], seg["end"])
+        kept = ((_read(ctx, cid) or {}).get("data") or {}).get("embedding")
+        if kept:
+            body["embedding"] = kept
+        return None
+    seg_scratch = scratch / f"embed_{seg['start']:.2f}"
+    frames = (lambda: _frames(source(), seg, seg_scratch, n, ctx)) if n else None
+    try:
+        got = emb.ensure(ctx, None, body, frames, describer=describer, n_frames=n)
+    except emb.Held as exc:
+        seg["embedding"] = f"held: {exc}"
+        return None
+    finally:
+        shutil.rmtree(seg_scratch, ignore_errors=True)
+    body["embedding"] = got["embedding"]
+    seg["embedding"] = "embedded"
+    return got.get("stamp")
+
+
 def _publish(body: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
     """Upsert one clip: the server derives its id from parent + range, so the same range
     always lands on the same record. A backbone outage parks the job (this asset's earlier
@@ -719,6 +766,8 @@ def _publish(body: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
     except BackboneError as exc:
         if exc.status in (401, 403):
             raise JobError(f"backbone refused the runner's key for media clips: {exc}") from exc
+        if emb.rejected(exc):
+            raise JobError(f"the records API rejected the embedding field shape ({exc})") from exc
         return {"outcome": "failed", "error": str(exc)[:300]}
     doc = res.get("doc") or {}
     if not isinstance(doc.get("id"), str):

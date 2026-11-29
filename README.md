@@ -24,6 +24,7 @@ transcription burn no Devin ACU or API tokens. A localhost status page shows it 
 | `catalog_publish` | publishes the tagged entries of the folders' indexes (via `<root>/_index/catalog.jsonl`) as backbone `record.media_asset` (hashing once, probing where missing, optionally transcribing locally, idempotent upsert); org only from `params.org`/`params.orgs` | none (omit `model`) | `.json` report (per-folder created/updated/skipped/duplicates/held/failed) |
 | `folder_inventory` | model-free stat walk of media folders (vision_tag extensions) + unindexed diff against `<root>/_index/catalog.jsonl` | none (omit `model`) | `.jsonl` (one `{root, rel, size_bytes, mtime, media}` per file) + `<stem>.unindexed.json` |
 | `clip_segment` | cuts long published videos into virtual 12-40 s clips (ffmpeg scene + silence boundaries, vision-model usability verdict and per-range caption/tags), upserted as backbone clip records (`record.media_asset` with `parent_asset_id` + range; org = the parent's, rights from the parent); no bytes cut or copied into the catalog; org mapping as `catalog_publish`, unmapped footage held | Ollama vision model, default `muse-glimmer:30b` | `.json` report (per-asset proposed/kept/held + clip ids) |
+| `embed_assets` | embeds published catalog records (assets, and the clips this runner segmented) into the catalog's one vector space: `nomic-embed-text:v1.5` (768 dims, local Ollama) over each record's caption/tags plus a local vision model's description of frames sampled from it (a clip: inside its own range); skips records whose stored embedding is current (same model version + input), holds records with nothing to embed; `catalog_publish` and `clip_segment` embed what they publish the same way (`params.embed: false` opts out) | the frame describer, default `muse-glimmer:30b` (optional) | `.json` report (model, dims, scanned/embedded/skipped-current/held, wall time, probe rankings) |
 
 ComfyUI/media generation is not in v1. To add a kind, write a module that subclasses
 `ultron_worker.jobs.JobKind` and calls `register(...)`, then list it under `runner.job_modules`
@@ -208,7 +209,7 @@ Quit the app from its tray icon before re-running the installer by hand. Then:
    `%ProgramData%\Ultron\runner.key`. Nothing in this repo creates, stores or sends a key anywhere
    else, and the app never displays it.
 2. **Config.** Set `backbone.url` and `runner.allowed_roots` (the photo, video and Dropbox folders).
-3. **Models.** For example `ollama pull llava:13b`, `ollama pull nomic-embed-text`.
+3. **Models.** For example `ollama pull llava:13b`, `ollama pull nomic-embed-text`; the catalog embeddings need `ollama pull nomic-embed-text:v1.5`.
 4. **Check.**
    `& "$env:ProgramData\Ultron\ultron-runner.cmd" --config "$env:ProgramData\Ultron\config.toml" --check`
    This confirms the key's identity, shows the queue, probes Ollama and lists the job kinds.

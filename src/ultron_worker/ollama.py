@@ -74,6 +74,24 @@ class Ollama:
             body["options"] = options
         return str(self._post("/api/generate", body).get("response", ""))
 
+    def model_digest(self, model: str) -> str:
+        """The pulled model's manifest digest (``/api/tags``): its exact version on this box."""
+        req = urllib.request.Request(self.url + "/api/tags", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 (loopback)
+                tags = json.loads(resp.read() or b"{}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
+            raise OllamaUnavailable(
+                f"ollama unreachable at {self.url}: {getattr(exc, 'reason', exc)}"
+            ) from exc
+        names = {model, model if ":" in model else f"{model}:latest"}
+        for m in tags.get("models") or []:
+            if (m.get("name") in names or m.get("model") in names) and m.get("digest"):
+                return str(m["digest"]).removeprefix("sha256:")
+        raise OllamaModelMissing(
+            f"ollama has no model {model!r}; run `ollama pull {model}` on Ultron"
+        )
+
     def embed(self, model: str, texts: list[str]) -> list[list[float]]:
         out = self._post("/api/embed", {"model": model, "input": texts})
         vectors = out.get("embeddings")
