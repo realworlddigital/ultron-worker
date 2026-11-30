@@ -17,7 +17,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from ..ollama import OllamaError, OllamaModelMissing, OllamaUnavailable
 from . import register
 from .base import (
     SCRATCH_DIR,
+    CopyFailed,
     ItemFailed,
     ItemRetry,
     JobContext,
@@ -64,9 +67,22 @@ REPAIR = (
     'a non-empty sentence and "tags" is a JSON array of short keyword strings.'
 )
 FRAME_SIDE = 768
-COPY_SCRIPT = "import shutil, sys; shutil.copyfile(sys.argv[1], sys.argv[2])"
-COPY_MIN_BYTES_PER_S = 5_000_000  # scratch-copy deadline: FRAME_TIMEOUT + size at this rate
-COPY_POLL = 0.5  # seconds between scratch-copy deadline/stop checks
+# argv: source, destination, chunk bytes; prints the running byte count after every chunk
+COPY_SCRIPT = (
+    "import sys\n"
+    "n = 0\n"
+    "with open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:\n"
+    "    while chunk := src.read(int(sys.argv[3])):\n"
+    "        dst.write(chunk)\n"
+    "        n += len(chunk)\n"
+    "        print(n, flush=True)\n"
+)
+COPY_CHUNK = 1 << 20
+COPY_STALL_SECONDS = 300  # no bytes off the share for this long: the read is hung, not slow
+COPY_FLOOR_BYTES_PER_S = 250_000  # backstop for a trickle: COPY_STALL_SECONDS + size at 2 Mbit/s
+COPY_POLL = 0.5  # seconds between scratch-copy stall/stop checks
+COPY_LOG_SECONDS = 60  # a long copy logs its progress this often
+COPY_ASLEEP_SECONDS = 30  # a poll that took this much longer than COPY_POLL: the laptop slept
 FRAME_TIMEOUT = 90  # per local ffprobe/ffmpeg call: slower than this is broken, not slow
 CAPTION_MAX = 600
 TAG_MAX = 40
@@ -311,48 +327,81 @@ class VisionTag(JobKind):
             raise ItemFailed(f"unreadable image: {exc}") from exc
 
     def _copy(self, path: Path, local: Path, ctx: JobContext) -> None:
-        """Copy ``path`` to ``local`` in a child process with a size-based deadline: a read
-        that stalls on the share can't be interrupted in-thread and would hold the job thread
-        (and every queued card) forever. The child is killed on the deadline or a runner stop,
-        so it never outlives the item."""
+        """Copy ``path`` to ``local`` in a child process that reports every chunk it lands: a
+        read that stalls on the share can't be interrupted in-thread and would hold the job
+        thread (and every queued card) forever. The copy may take as long as it needs while
+        bytes keep arriving; it is killed when none arrive for ``COPY_STALL_SECONDS``, when it
+        runs below ``COPY_FLOOR_BYTES_PER_S`` overall, or on a runner stop, so it never outlives
+        the item. Time the machine spends asleep counts against neither limit. Every failure
+        here is a :class:`CopyFailed`, never "unreadable": nothing has read the file's contents
+        yet."""
         try:
             size = path.stat().st_size
         except OSError as exc:
-            raise ItemFailed(f"unreadable video: {exc}") from exc
-        deadline = FRAME_TIMEOUT + size / COPY_MIN_BYTES_PER_S
+            raise CopyFailed(f"copy to scratch failed: can't stat the source: {exc}") from exc
+        cap = COPY_STALL_SECONDS + size / COPY_FLOOR_BYTES_PER_S
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-c", COPY_SCRIPT, str(path), str(local)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                [sys.executable, "-c", COPY_SCRIPT, str(path), str(local), str(COPY_CHUNK)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
         except OSError as exc:
-            raise ItemFailed(f"unreadable video: copy to scratch failed: {exc}") from exc
-        started = time.monotonic()
+            raise CopyFailed(f"copy to scratch failed: {exc}") from exc
+        progress = _CopyProgress(proc)
+        progress.start()
+        started = logged = polled = awake = time.monotonic()
+        asleep = 0.0
+
+        def failed(why: str) -> CopyFailed:
+            copied, _ = progress.state()
+            msg = f"copy to scratch {why} ({_size(copied)} of {_size(size)} copied)"
+            log.warning("vision_tag %s: %s", path, msg)
+            return CopyFailed(msg)
+
         try:
             while True:
                 try:
-                    _, stderr = proc.communicate(timeout=COPY_POLL)
+                    proc.wait(timeout=COPY_POLL)
                     break
                 except subprocess.TimeoutExpired:
-                    if ctx.stop.is_set():
-                        raise JobStopped from None
-                    if time.monotonic() - started >= deadline:
-                        log.warning(
-                            "vision_tag %s: copy to scratch (%d bytes) timed out after %.0fs",
-                            path, size, deadline,
-                        )  # fmt: skip
-                        raise ItemFailed(
-                            f"unreadable video: copy to scratch timed out after {deadline:.0f}s"
-                        ) from None
+                    pass
+                if ctx.stop.is_set():
+                    raise JobStopped
+                now = time.monotonic()
+                if now - polled > COPY_POLL + COPY_ASLEEP_SECONDS:
+                    asleep += now - polled
+                    awake = now  # the share gets a fresh stall window to come back after a wake
+                polled = now
+                copied, at = progress.state()
+                if now - max(at, awake) >= COPY_STALL_SECONDS:
+                    raise failed(f"stalled: no data from the share for {COPY_STALL_SECONDS:g}s")
+                if now - started - asleep >= cap:
+                    raise failed(
+                        f"timed out after {cap:.0f}s (under {_size(COPY_FLOOR_BYTES_PER_S)}/s)"
+                    )
+                if now - logged >= COPY_LOG_SECONDS:
+                    logged = now
+                    log.info(
+                        "vision_tag %s: copying to scratch, %s of %s in %.0fs",
+                        path, _size(copied), _size(size), now - started,
+                    )  # fmt: skip
         finally:
             if proc.poll() is None:
                 proc.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=COPY_POLL)
+            progress.join(timeout=COPY_POLL)
         if proc.returncode != 0:
-            detail = " ".join(stderr.decode(errors="replace").split())[-300:]
-            raise ItemFailed(f"unreadable video: copy to scratch failed: {detail}")
+            detail = " ".join(" ".join(progress.tail).split())[-300:] or f"exit {proc.returncode}"
+            raise failed(f"failed: {detail}")
+        try:
+            landed = local.stat().st_size
+        except OSError as exc:
+            raise failed(f"failed: the local copy is missing: {exc}") from exc
+        if landed != size:
+            raise failed(f"incomplete: {_size(landed)} landed, the source changed or was cut")
 
     def _frames(self, path: Path, scratch: Path, n: int, ctx: JobContext) -> list[Path]:
         """Sample ``n`` frames. The video is copied into the item's scratch dir first (one
@@ -503,6 +552,41 @@ def _failed(result: dict[str, Any]) -> dict[str, Any]:
         "failed": str(reason),
     }
     return {k: v for k, v in out.items() if v is not None}
+
+
+class _CopyProgress(threading.Thread):
+    """Reads the copy child's output: its running byte count, and the tail of anything else
+    (a traceback) for the failure message."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        super().__init__(name="ultron-copy-progress", daemon=True)
+        self.stream = proc.stdout
+        self.tail: deque[str] = deque(maxlen=20)
+        self._copied, self._at = 0, time.monotonic()
+        self._lock = threading.Lock()
+
+    def run(self) -> None:
+        assert self.stream is not None
+        with contextlib.suppress(OSError, ValueError):
+            for raw in self.stream:
+                line = raw.decode(errors="replace").strip()
+                if line.isdigit():
+                    with self._lock:
+                        self._copied, self._at = int(line), time.monotonic()
+                elif line:
+                    self.tail.append(line)
+
+    def state(self) -> tuple[int, float]:
+        """Bytes copied so far, and when the last chunk landed (monotonic)."""
+        with self._lock:
+            return self._copied, self._at
+
+
+def _size(n: float) -> str:
+    for unit, scale in (("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if n >= scale:
+            return f"{n / scale:.1f} {unit}"
+    return f"{n:.0f} B"
 
 
 def _ffmpeg_error(exc: BaseException) -> str:
