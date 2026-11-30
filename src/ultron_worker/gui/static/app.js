@@ -25,7 +25,7 @@
   const pill = (el, state, label) => { el.dataset.state = state; el.querySelector("span").textContent = label; };
   const show = (el, on) => { el.hidden = !on; };
 
-  const TOKEN = (document.querySelector('meta[name="ultron-control"]') || {}).content || "";
+  let TOKEN = (document.querySelector('meta[name="ultron-control"]') || {}).content || "";
   const CAN = TOKEN && !TOKEN.startsWith("{{");
   if (!CAN) document.querySelectorAll("[data-controls]").forEach((el) => { el.hidden = true; });
   let state = null;
@@ -34,15 +34,26 @@
     const s = (Date.now() - new Date(iso).getTime()) / 1000;
     return s < 3600 ? `${Math.max(0, Math.round(s / 60))}m` : s < 86400 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 86400)}d`;
   };
+  // A restarted runner has a new token: re-read it from the page once on a 403.
+  async function refreshToken() {
+    const html = await (await fetch("/", { cache: "no-store" })).text();
+    const m = html.match(/name="ultron-control" content="([^"]*)"/);
+    if (m && m[1]) TOKEN = m[1];
+  }
+  const send = (action, taskId) => fetch("/api/control", {
+    method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Ultron-Control": TOKEN },
+    body: JSON.stringify({ action, task_id: taskId || null }),
+  });
   async function act(action, taskId, confirmText) {
     if (confirmText && !window.confirm(confirmText)) return;
     const msg = $("control-msg");
     try {
-      const res = await fetch("/api/control", {
-        method: "POST", cache: "no-store",
-        headers: { "Content-Type": "application/json", "X-Ultron-Control": TOKEN },
-        body: JSON.stringify({ action, task_id: taskId || null }),
-      });
+      let res = await send(action, taskId);
+      if (res.status === 403) {
+        await refreshToken();
+        res = await send(action, taskId);
+      }
       const out = await res.json().catch(() => ({}));
       if (!res.ok || out.ok === false) throw new Error(out.error || `HTTP ${res.status}`);
       msg.hidden = true;
