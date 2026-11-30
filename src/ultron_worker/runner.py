@@ -31,6 +31,7 @@ from typing import Any
 from . import __version__, jobs
 from .backbone import Backbone, BackboneError, BackboneUnavailable, ScopeViolation
 from .config import Config
+from .controls import CANCELLED, STOPPED, Controls
 from .feeds import FeedRunner
 from .inbox import InboxWatcher
 from .jobs.base import (
@@ -69,6 +70,7 @@ class _Event:
     severity: str = "routine"
     data: dict[str, Any] = field(default_factory=dict)
     attempts: int = 0
+    note_kind: str | None = None  # set: a card note (``summary`` is its body), not an event
 
 
 class Outbox:
@@ -145,6 +147,18 @@ class _Stopped(Exception):
     """Runner shutting down mid-job: leave the card in_progress, keep the checkpoint."""
 
 
+class _Halted(Exception):
+    """A control (stop / cancel / queue pause / the card moved elsewhere) landed at an item
+    boundary: the checkpoint is intact, nothing is half-committed."""
+
+    def __init__(self, control: str) -> None:
+        super().__init__(control)
+        self.control = control
+
+
+CLAIM_REFUSED_SKIP = 300.0  # seconds a card whose claim the backbone refused is passed over
+
+
 def job_fingerprint(job_spec: dict[str, Any]) -> str:
     """What the checkpoints depend on; normalised like JobSpec.from_card (no params == {})."""
     return json.dumps(
@@ -186,6 +200,10 @@ class Runner:
         self._verified = False
         self.outbox = Outbox()
         self._backbone_down = False  # the last flush hit a dead backbone: wait for a good poll
+        self._refused: dict[str, float] = {}  # card -> when its claim was refused (e.g. held)
+        self.controls = Controls(
+            self.store, emit=self._safe_event, note=self._safe_note, wake=self.poll_now.set
+        )
         jobs.load(cfg.job_modules)
         self.inbox: InboxWatcher | None = None
         if cfg.media_inbox.enabled:
@@ -228,11 +246,29 @@ class Runner:
         self.flush_outbox()
         busy = self._job_thread is not None and self._job_thread.is_alive()
         current = (self.board.current() or {}).get("task_id")
-        runnable = [t for t in in_progress if self._resumable(t)] + dispatched
-        self.board.set_queue(
-            [_queue_row(t, self.store.job(t["id"])) for t in runnable if t["id"] != current]
+        if current and current not in {t["id"] for t in in_progress}:
+            self._check_current(current)
+        self._deliver_cancels()
+        now = time.monotonic()
+        self._refused = {t: at for t, at in self._refused.items() if now - at < CLAIM_REFUSED_SKIP}
+        held = self.controls.held()
+        resumable = [t for t in in_progress if self._resumable(t) and t["id"] not in held]
+        ordered = self.controls.claim_order(dispatched)
+        self.controls.observe(
+            {t["id"] for t in in_progress + dispatched},
+            [t["id"] for t in ordered],
+            current,
         )
-        if busy or not runnable or self.stop.is_set():
+        runnable = [t for t in resumable + ordered if t["id"] not in self._refused]
+        rows = [_queue_row(t, self.store.job(t["id"])) for t in resumable + ordered]
+        rows += [
+            {**_queue_row(t, self.store.job(t["id"])), "held": held[t["id"]]}
+            for t in in_progress + dispatched
+            if t["id"] in held and t["id"] != current
+        ]
+        self.board.set_queue([r for r in rows if r["task_id"] != current])
+        self.board.set_controls(self.controls.snapshot())
+        if busy or not runnable or self.stop.is_set() or self.controls.paused:
             return
         card = runnable[0]
         fresh = card.get("status") == "dispatched"
@@ -251,10 +287,15 @@ class Runner:
 
     def flush_outbox(self) -> None:
         """Deliver the job's queued events (never called from the job thread mid-job)."""
+
+        def send(e: _Event) -> None:
+            if e.note_kind:
+                self.bb.note(e.tid, e.summary, kind=e.note_kind)
+            else:
+                self.bb.event(e.action, e.tid, e.summary, severity=e.severity, **e.data)
+
         try:
-            self.outbox.flush(
-                lambda e: self.bb.event(e.action, e.tid, e.summary, severity=e.severity, **e.data)
-            )
+            self.outbox.flush(send)
         except BackboneUnavailable as exc:
             self._backbone_down = True
             self.board.contact(False, f"backbone unreachable: {exc}")
@@ -280,6 +321,78 @@ class Runner:
             )
         self._verified = True
 
+    def _check_current(self, tid: str) -> None:
+        """The running card isn't in_progress any more on the backbone (a manager-view cancel,
+        David moving it): read it, and halt the run at the next item boundary if so."""
+        try:
+            card = self.bb.card(tid)
+        except BackboneUnavailable:
+            return
+        except BackboneError as exc:
+            if exc.status != 404:
+                return
+            card = {"status": "deleted"}
+        status = (card or {}).get("status")
+        if status and status != "in_progress":
+            log.warning("card %s moved to %s outside the runner: halting its run", tid, status)
+            self.controls.external(tid, status)
+
+    def _deliver_cancels(self) -> None:
+        """Close cards cancelled at the app. The runner key closes only in_progress -> done |
+        needs_david, so a refused -> cancelled falls back to needs_david (a claimed card) or to
+        an action note (a queued card, which the runner then never claims)."""
+        for tid, rec in self.controls.held().items():
+            if rec["why"] != CANCELLED or rec.get("reported"):
+                continue
+            where = f" at {rec['done']} item(s) checkpointed" if rec.get("done") is not None else ""
+            try:
+                try:
+                    why = f"Cancelled from the Ultron app{where}."
+                    self.bb.transition(tid, "cancelled", note=why)
+                    result = "cancelled"
+                    self.bb.note(tid, f"{why} Ultron won't work this card again.")
+                except BackboneError as exc:
+                    log.info("cancel of %s: -> cancelled refused (%s)", tid, exc)
+                    card = self.bb.card(tid) or {}
+                    if card.get("status") == "in_progress":
+                        self.bb.transition(
+                            tid,
+                            "needs_david",
+                            note=f"{why} Please move it to cancelled.",
+                        )
+                        result = "needs_david"
+                    else:
+                        result = "skipped"
+                    self.bb.note(
+                        tid,
+                        f"Cancelled from the Ultron app{where}. Ultron stopped working this card "
+                        f"and will not claim it again, but its key can't close a "
+                        f"{card.get('status') or 'queued'} card: please move it to cancelled.",
+                        kind="action",
+                    )
+                self.bb.event(
+                    "cancelled",
+                    tid,
+                    f"Ultron cancelled {tid} from the app ({result})",
+                    severity="notable",
+                    result=result,
+                    items_done=rec.get("done"),
+                    by=rec.get("by"),
+                )
+            except BackboneUnavailable as exc:
+                log.warning("cancel of %s deferred (backbone unreachable): %s", tid, exc)
+                return
+            except BackboneError as exc:
+                log.error("cancel of %s refused: %s", tid, exc)
+                result = "refused"
+            self.controls.update_hold(tid, reported=True, result=result)
+
+    def act(self, action: str, task_id: str | None = None) -> dict[str, Any]:
+        """A control from the app / status GUI (see :mod:`ultron_worker.controls`)."""
+        result = self.controls.act(action, task_id)
+        self.board.set_controls(self.controls.snapshot())
+        return result
+
     def _resumable(self, task: dict[str, Any]) -> bool:
         job = self.store.job(task["id"])
         return job is None or job["status"] != "needs_david"
@@ -287,10 +400,13 @@ class Runner:
     # ---- one job --------------------------------------------------------------
     def _execute_safely(self, card: dict[str, Any], fresh: bool) -> None:
         try:
+            self.controls.current = card.get("id")
             self.execute(card, fresh=fresh)
         except Exception:  # noqa: BLE001 (a runner bug must never kill the poll loop)
             log.exception("job %s crashed the executor", card.get("id"))
         finally:
+            self.controls.finished(card.get("id"))
+            self.controls.current = None
             self.board.set_current(None)
             self.poll_now.set()
 
@@ -306,7 +422,8 @@ class Runner:
             try:
                 self.bb.transition(tid, "in_progress", note="Picked up by Ultron (local-ultron).")
             except BackboneError as exc:
-                log.warning("claim of %s refused (%s): leaving it", tid, exc)
+                log.warning("claim of %s refused (%s): passing it over for now", tid, exc)
+                self._refused[tid] = time.monotonic()
                 return
         job_spec = data.get("job") if isinstance(data.get("job"), dict) else {}
         job = self.store.start_job(
@@ -331,6 +448,9 @@ class Runner:
             log.info("job %s paused for shutdown at %s items", tid, self.store.job(tid)["done"])
             self.store.update_job(tid, current_item=None)
             return
+        except _Halted as halt:
+            self._halted(tid, title, halt.control)
+            return
         except JobError as exc:
             self._fail(tid, str(exc), retryable=exc.retryable)
         except OllamaModelMissing as exc:
@@ -345,6 +465,49 @@ class Runner:
         job = self.store.job(tid)
         if job and job["status"] in ("finished", "failing"):
             self._report(tid, job)
+
+    def _halted(self, tid: str, title: str, control: str) -> None:
+        """A control landed at an item boundary: record it locally and on the card."""
+        job = self.store.job(tid) or {"done": 0, "total": 0}
+        at = f"{job['done']}/{job['total']} items checkpointed"
+        log.info("job %s halted by %s at %s", tid, control, at)
+        data = {"control": control, "items_done": job["done"], "items_total": job["total"]}
+        if control == "stop":
+            self.store.update_job(tid, status="stopped", current_item=None)
+            self.controls.hold(tid, STOPPED, done=job["done"])
+            self._safe_event("stopped", tid, f"Ultron stopped {title} at {at}", **data)
+            self._safe_note(
+                tid,
+                f"Stopped from the Ultron app at {at} (nothing half-done; the checkpoint is "
+                "kept). Ultron moved on to the next card. Press Resume in the app to continue "
+                "from the checkpoint. The card stays in_progress: the runner key has no "
+                "in_progress -> dispatched move.",
+            )
+        elif control == "cancel":
+            self.store.update_job(tid, status="cancelled", current_item=None)
+            self.controls.hold(tid, CANCELLED, reported=False, done=job["done"])
+            self._safe_event("halted", tid, f"Ultron halted {title} for a cancel at {at}", **data)
+        elif control == "pause":
+            self.store.update_job(tid, current_item=None)
+            self._safe_event("paused", tid, f"Ultron paused {title} at {at} (queue paused)", **data)
+        else:  # external:<status>
+            status = control.split(":", 1)[1]
+            self.store.update_job(
+                tid, status="cancelled" if status == "cancelled" else "released", current_item=None
+            )
+            self._safe_event(
+                "stopped",
+                tid,
+                f"Ultron stopped {title} at {at}: the card moved to {status} outside the runner",
+                severity="notable",
+                card_status=status,
+                **data,
+            )
+            self._safe_note(
+                tid,
+                f"Ultron saw this card move to {status} and stopped working it at {at}; the "
+                "slot went to the next card.",
+            )
 
     def _run(self, tid: str, title: str, data: dict[str, Any], job: dict[str, Any]) -> None:
         spec = JobSpec.from_card(data)
@@ -412,6 +575,8 @@ class Runner:
                     continue
                 if self.stop.is_set():
                     raise _Stopped
+                if control := self.controls.halt_for(tid):
+                    raise _Halted(control)
                 if active > budget_s and BUDGET_GRACE:
                     self.stop.wait(BUDGET_GRACE)
                     active = self.store.add_active(tid, clock.lap())
@@ -446,8 +611,12 @@ class Runner:
                     tid, item.key, result, done=done, current_item=item.label, timing=timing
                 )
                 active = self.store.add_active(tid, clock.lap())
-                self.board.update_current(done=done, elapsed_s=round(active))
                 name, post = _item_name(item, ctx), time.perf_counter() - post_started
+                self.board.update_current(
+                    done=done,
+                    elapsed_s=round(active),
+                    last_item=_last_item(name, result, timing, post, ctx.timing.counts),
+                )
                 if time.monotonic() - last_progress >= self.cfg.progress_seconds:
                     last_progress = time.monotonic()
                     last = (
@@ -623,6 +792,10 @@ class Runner:
         """Queue a job event: never a network call on the job thread (see :class:`Outbox`)."""
         self.outbox.put(_Event(action, tid, summary, severity, data), coalesce=self._backbone_down)
 
+    def _safe_note(self, tid: str, body: str, *, kind: str = "update") -> None:
+        """Queue a card note through the same outbox (in order with the card's events)."""
+        self.outbox.put(_Event("note", tid, body, note_kind=kind))
+
     # ---- heartbeat + sleep watch ----------------------------------------------
     def heartbeat(self) -> None:
         cur = self.board.current() or {}
@@ -637,6 +810,7 @@ class Runner:
                     "done": cur.get("done"),
                     "total": cur.get("total"),
                     "queue": len(self.board.snapshot()["queue"]),
+                    "queue_paused": self.controls.paused,
                     **(
                         {"inbox": {**self.inbox.last, "pending": self.inbox.last_counts}}
                         if self.inbox is not None

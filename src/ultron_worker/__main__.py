@@ -161,7 +161,7 @@ def _run(args: argparse.Namespace, cfg: Config, runner: Runner, log: logging.Log
         runner.tick()
         return 0
     if cfg.gui_enabled and not args.no_gui:
-        start_gui(runner.board, cfg.gui_host, cfg.gui_port)
+        start_gui(runner.board, cfg.gui_host, cfg.gui_port, runner.act)
 
     def _stop(*_: object) -> None:
         log.info("stopping: the current job pauses at its checkpoint")

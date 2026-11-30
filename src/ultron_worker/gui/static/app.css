@@ -88,3 +88,17 @@ label { display: block; color: var(--muted); font: 10px var(--mono); letter-spac
 .foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 8px; }
 @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, 1fr); } }
 @media (prefers-reduced-motion: reduce) { .sigil, .pill b { animation: none !important; } }
+.actions { display: flex; gap: 10px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+.phases { margin-top: 12px; }
+.phases span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+button { font: 600 12px var(--mono); letter-spacing: .06em; padding: 7px 14px; border-radius: 8px; cursor: pointer; color: #ffd5d9; background: rgba(255,42,61,.08); border: 1px solid rgb(var(--red-rgb) / .35); }
+button:hover:not(:disabled) { background: rgba(255,42,61,.18); }
+button:disabled { opacity: .4; cursor: default; }
+button.danger { color: var(--amber); border-color: rgba(255,181,71,.45); }
+button.small { padding: 2px 8px; font-size: 11px; margin-left: 4px; }
+.eyebrow button.small { float: right; }
+.pending { color: var(--amber); font: 11px var(--mono); }
+.banner { margin: 8px 0; padding: 8px 10px; border-radius: 8px; color: var(--amber); border: 1px solid rgba(255,181,71,.4); font-size: 12px; }
+.list .tools { flex: none; white-space: nowrap; }
+.list li.held { opacity: .7; }
+.detail.err { color: var(--amber); }
