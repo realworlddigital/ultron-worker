@@ -73,6 +73,7 @@ RUN_RESULTS = {
     "released": "card moved away",
     "running": "paused (runner shutdown)",
 }
+FAILED_RUNS = ("failing", "needs_david", "retry_wait")  # an item in flight then failed its stage
 
 
 @dataclass
@@ -657,7 +658,6 @@ class Runner:
                     consecutive_failures += 1
                     retry_pass = isinstance(exc, ItemRetry) and done > 0  # not a broken job
                     if successes == 0 and consecutive_failures >= BROKEN_AFTER and not retry_pass:
-                        tracker.end_item(name, {"failed": str(exc)}, done=done)
                         raise JobError(
                             f"first {BROKEN_AFTER} items all failed; last: {exc}", retryable=False
                         ) from exc
@@ -732,8 +732,10 @@ class Runner:
         if tracker is None:
             return
         try:
-            status = (self.store.job(tid) or {}).get("status") if tid else None
-            tracker.finish(RUN_RESULTS.get(str(status), str(status or "ended")), now_iso())
+            job = (self.store.job(tid) or {}) if tid else {}
+            status = job.get("status")
+            error = job.get("error") or "job failed" if status in FAILED_RUNS else None
+            tracker.finish(RUN_RESULTS.get(str(status), str(status or "ended")), now_iso(), error)
         except Exception:  # noqa: BLE001 (display state must never break the runner)
             log.exception("stage status of %s not saved", tid)
         finally:

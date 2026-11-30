@@ -160,3 +160,22 @@ def test_gui_serves_the_pipeline_panel_from_fixture_state(make) -> None:
         assert 'ok: "green", failed: "red", partial: "amber", running: "amber"' in js
     finally:
         g.close()
+
+
+def test_a_missing_model_turns_the_stage_red_with_the_item(
+    make, library, tmp_path, monkeypatch
+) -> None:
+    from ultron_worker.ollama import OllamaModelMissing
+
+    def missing(self, spec, ctx, prompt, images):
+        raise OllamaModelMissing("model 'muse-glimmer:30b' not found")
+
+    monkeypatch.setattr(VisionTag, "_ask", missing)
+    runner, bb, _ = make()
+    bb.add("t1", inputs=[str(library)], output=str(tmp_path / "tags.jsonl"))
+    runner.tick()
+    final = runner.board.snapshot()["stages"]
+    tags = final["stages"][0]
+    assert final["result"] == "needs David"
+    assert tags["state"] == "failed" and tags["failed_count"] == 1
+    assert tags["last_error_item"].endswith("a.png") and "not found" in tags["last_error"]

@@ -196,14 +196,24 @@ class StageTracker:
         self._publish(self.raw())
 
     def end_item(self, name: str, result: dict[str, Any], *, done: int) -> None:
-        self._count(name, item_outcomes(self.kind, result))
+        outcomes = item_outcomes(self.kind, result)
+        stage = (self.current or {}).get("stage")
+        if stage and self.kind == "prep_assets" and not isinstance(result.get("stages"), dict):
+            outcomes = {stage: ("failed", _error(result) or "not processed")}  # failed mid-stage
+        self._count(name, outcomes)
         self.job["done"] = done
         self.current = None
         raw = self.raw()
         self._publish(raw)
         self._persist(raw)
 
-    def finish(self, result: str, finished_at: str) -> dict[str, Any]:
+    def finish(self, result: str, finished_at: str, error: str | None = None) -> dict[str, Any]:
+        """The run ended. ``error``: why it failed; an item still in flight then failed the
+        stage it was on (a missing model, a broken job), so that light goes red, named."""
+        if error is not None and self.current is not None:
+            stage = self.current["stage"] or next(iter(self.live), None)
+            if stage:
+                self._count(self.current["name"], {stage: ("failed", error)})
         self.current = None
         self.result, self.finished_at = result, finished_at
         raw = self.raw()
