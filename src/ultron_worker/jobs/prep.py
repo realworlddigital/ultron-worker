@@ -341,9 +341,13 @@ class PrepAssets(JobKind):
                 return self._done(res, stages, retry)
             aid = res["asset_id"] = pub["asset_id"]
             clips: list[dict[str, Any]] = []
+            refused: list[str] = []
             if p["media"] == "video":
-                stage("segments", lambda: self._segments(aid, rec, stamp, spec, ctx, dec, clips))
+                stage("segments", lambda: self._segments(aid, rec, stamp, spec, ctx, dec, clips,
+                                                         refused))  # fmt: skip
                 res["clips"] = len(clips)
+                if refused:
+                    res["clips_refused"] = refused  # kept clips the catalog didn't take
                 if model := _transcription(spec):
                     stage("transcript", lambda: self._transcript(aid, model, path, stamp, dec, ctx))
             stage("embeddings", lambda: self._embeddings(aid, clips, spec, ctx, dec))
@@ -435,7 +439,7 @@ class PrepAssets(JobKind):
     # ---- stage B: segments (clip_segment) ------------------------------------------------
     def _segments(
         self, aid: str, rec: dict[str, Any], stamp: dict[str, Any], spec: JobSpec,
-        ctx: JobContext, dec: _Decoded, clips: list[dict[str, Any]],
+        ctx: JobContext, dec: _Decoded, clips: list[dict[str, Any]], refused: list[str],
     ) -> str:  # fmt: skip
         duration = (rec.get("technical") or _technical(rec) or {}).get("duration_sec")
         if not isinstance(duration, int | float) or duration <= 0:
@@ -466,8 +470,11 @@ class PrepAssets(JobKind):
         got = segment_parent({}, aid, pdata, stamp, float(duration), seg_spec, ctx, win,
                              dec.local, dec.scratch / "segments", own)  # fmt: skip
         clips.extend(c for c in got.get("clips", []) if c.get("clip_id"))
-        if refused := [c for c in got.get("clips", []) if c.get("error")]:
-            ctx.flag_stage("segments", f"{len(refused)} clip(s) refused: {refused[0]['error']}")
+        refused.extend(
+            str(c["error"])[:200]
+            for c in got.get("clips", [])
+            if c.get("error") and not c.get("clip_id")
+        )
         return "segmented"
 
     # ---- optional stage: transcript --------------------------------------------------------

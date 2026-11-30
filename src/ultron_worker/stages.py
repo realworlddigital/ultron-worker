@@ -76,14 +76,18 @@ def item_outcomes(kind: str, result: dict[str, Any]) -> dict[str, tuple[Outcome,
         stages = result.get("stages")
         if not isinstance(stages, dict):  # the item failed before any stage ran
             return {"tags": ("failed", _error(result) or "not processed")}
-        return {s: _word(stages[s]) for s in STAGES if s in stages}
+        out = {s: _word(stages[s]) for s in STAGES if s in stages}
+        if (refused := result.get("clips_refused")) and out.get("segments", ("",))[0] == "done":
+            out["segments"] = ("failed", f"{len(refused)} clip(s) refused: {refused[0]}")
+        return out
     live = KIND_STAGES.get(kind)
     if not live:
         return {}
     (stage,) = live
     if (why := _error(result)) is not None:
         return {stage: ("failed", why)}
-    if refused := [c for c in result.get("clips") or [] if c.get("error")]:  # clip_segment
+    clips = result.get("clips") or []
+    if refused := [c for c in clips if c.get("error") and not c.get("clip_id")]:  # clip_segment
         return {stage: ("failed", f"{len(refused)} clip(s) refused: {refused[0]['error']}")}
     if "held" in result or result.get("short") or result.get("outcome") == "current":
         return {stage: ("skipped", None)}
@@ -164,7 +168,6 @@ class StageTracker:
         }
         self.current: dict[str, Any] | None = None
         self._stage_started = 0.0
-        self._flagged: dict[str, str] = {}
         self.finished_at: str | None = None
         self.result: str | None = None
         self._publish, self._persist = publish, persist
@@ -185,7 +188,6 @@ class StageTracker:
     def begin_item(self, name: str) -> None:
         single = self.live[0] if len(self.live) == 1 else None
         self.current = {"name": name, "stage": single, "stage_seconds": {}, "phases": {}}
-        self._flagged: dict[str, str] = {}
         self._stage_started = time.perf_counter()
         self._publish(self.raw())
 
@@ -199,17 +201,8 @@ class StageTracker:
             self.current["phases"] = {k: round(v, 3) for k, v in phases.items()}
         self._publish(self.raw())
 
-    def flag(self, stage: str, why: str) -> None:
-        """The current item's ``stage`` went wrong in a way its result word doesn't show."""
-        if self.current is not None:
-            self._flagged[stage] = why
-
     def end_item(self, name: str, result: dict[str, Any], *, done: int) -> None:
         outcomes = item_outcomes(self.kind, result)
-        for stage, why in self._flagged.items():
-            if outcomes.get(stage, ("done", None))[0] == "done":
-                outcomes[stage] = ("failed", why)
-        self._flagged = {}
         stage = (self.current or {}).get("stage")
         if stage and self.kind == "prep_assets" and not isinstance(result.get("stages"), dict):
             outcomes = {stage: ("failed", _error(result) or "not processed")}  # failed mid-stage

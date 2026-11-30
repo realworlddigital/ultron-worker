@@ -623,7 +623,6 @@ class Runner:
         )
         tracker.seed_skipped(seeded_n)
         ctx.on_stage = lambda stage: tracker.enter(stage, ctx.timing.seconds)
-        ctx.on_stage_flag = tracker.flag
         clock = _ActiveClock(self.board)
         active = job["active_seconds"]
         last_progress = 0.0

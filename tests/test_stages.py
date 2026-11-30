@@ -186,3 +186,14 @@ def test_a_refused_clip_fails_a_clip_segment_item() -> None:
     t.end_item("NAS/a.mp4", {"kept": 1, "clips": [{"start": 0, "error": "backbone 422"}]}, done=1)
     seg = _stage(t.raw(), "segments")
     assert seg["state"] == "failed" and "backbone 422" in seg["last_error"]
+
+
+def test_refused_clips_stay_red_on_resume_and_clear_once_published() -> None:
+    t, _ = _tracker("prep_assets")
+    refused = {**_prep(), "clips_refused": ["backbone 422: overlaps"]}
+    t.seed({"k1": refused}, {"k1": "NAS/keynote.mp4"})
+    seg = _stage(t.raw(), "segments")
+    assert seg["state"] == "failed" and seg["last_error_item"] == "NAS/keynote.mp4"
+    t2, _ = _tracker("clip_segment")
+    t2.end_item("NAS/a.mp4", {"clips": [{"clip_id": "c1", "error": "backbone 422"}]}, done=1)
+    assert _states(t2.raw())["segments"] == "ok"  # refused once, published since
