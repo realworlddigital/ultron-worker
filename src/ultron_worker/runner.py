@@ -468,6 +468,26 @@ class Runner:
         if job and job["status"] in ("finished", "failing"):
             self._report(tid, job)
 
+    def _halt(
+        self,
+        kind: Any,
+        spec: JobSpec,
+        items: list[WorkItem],
+        results: dict[str, dict[str, Any]],
+        ctx: JobContext,
+        control: str,
+    ) -> _Halted:
+        """A run that will never finalize (cancelled, or the card moved away) first lets its
+        kind release what finalize would have flushed; a stop or pause resumes and finalizes."""
+        if control == "cancel" or control.startswith("external:"):
+            try:
+                kind.abandon(
+                    spec, [(it, results[it.key]) for it in items if it.key in results], ctx
+                )
+            except Exception:  # noqa: BLE001 (the halt must still land)
+                log.exception("abandon of %s failed", ctx.task_id)
+        return _Halted(control)
+
     def _halted(self, tid: str, title: str, control: str) -> None:
         """A control landed at an item boundary: record it locally and on the card."""
         job = self.store.job(tid) or {"done": 0, "total": 0}
@@ -578,7 +598,7 @@ class Runner:
                 if self.stop.is_set():
                     raise _Stopped
                 if control := self.controls.halt_for(tid):
-                    raise _Halted(control)
+                    raise self._halt(kind, spec, items, results, ctx, control)
                 if active > budget_s and BUDGET_GRACE:
                     self.stop.wait(BUDGET_GRACE)
                     active = self.store.add_active(tid, clock.lap())
@@ -639,7 +659,7 @@ class Runner:
                     )
                 )
             if control := self.controls.halt_for(tid):  # landed during the last item
-                raise _Halted(control)
+                raise self._halt(kind, spec, items, results, ctx, control)
             self.board.update_current(current_item="writing output")
             ordered: list[tuple[WorkItem, dict[str, Any]]] = [(it, results[it.key]) for it in items]
             output = kind.finalize(spec, ordered, ctx)

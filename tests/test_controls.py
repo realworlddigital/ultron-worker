@@ -346,3 +346,18 @@ def test_pending_cancel_of_a_card_closed_meanwhile_doesnt_wedge_a_restart(
     assert "t1" not in again.store.control("held")  # settled, then pruned: the card is closed
     assert bb.transitions.count(("t1", "cancelled")) == 0
     assert bb.tasks["t2"]["status"] == "done"
+
+
+@pytest.mark.parametrize(("control", "abandons"), [("cancel", True), ("stop", False)])
+def test_a_cancelled_run_lets_its_kind_release_partial_work(
+    make, library, tmp_path, monkeypatch, control, abandons
+) -> None:
+    from ultron_worker.jobs.base import JobKind
+
+    seen: list[int] = []
+    monkeypatch.setattr(JobKind, "abandon", lambda self, spec, done, ctx: seen.append(len(done)))
+    runner, bb, ollama = make()
+    card(bb, "t1", library, tmp_path)
+    act_at(runner, ollama, 2, control, "t1")
+    runner.tick()
+    assert seen == ([2] if abandons else [])
