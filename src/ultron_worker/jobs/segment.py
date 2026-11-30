@@ -281,8 +281,6 @@ class ClipSegment(JobKind):
         if duration <= win["max_sec"]:
             return {**result, "short": True, "proposed": 0, "kept": 0, "clips": []}
 
-        state_path = ctx.work_dir / STATE_DIR / f"{aid}.json"
-        state = _load_state(state_path, stamp, _settings(spec, win))
         scratch = ctx.work_dir / SCRATCH_DIR / hashlib.sha1(item.key.encode()).hexdigest()[:16]
         local: list[Path] = []  # the scratch copy, made on first need
 
@@ -296,72 +294,11 @@ class ClipSegment(JobKind):
             return local[0]
 
         try:
-            if state.get("segments") is None:
-                with ctx.phase("analysis"):
-                    scenes, silences = _analyse(source(), duration, spec, ctx)
-                state["segments"] = [
-                    {"start": s, "end": e, "cut": cut}
-                    for s, e, cut in propose(duration, scenes, silences, **win)
-                ]
-                state["scenes"], state["silences"] = len(scenes), len(silences)
-                _save_state(state_path, state)
-            model = spec.model or DEFAULT_MODEL
-            retry: list[str] = []
-            for seg in state["segments"]:
-                if seg.get("verdict") is not None:
-                    continue
-                if ctx.stop.is_set():
-                    raise JobStopped
-                seg_scratch = scratch / f"seg_{seg['start']:.2f}"
-                try:
-                    frames = _frames(source(), seg, seg_scratch, int(win["frames"]), ctx)
-                    if not frames:
-                        seg.update(verdict="rejected", reason="no frames could be extracted")
-                    else:
-                        seg.update(_judge(spec, ctx, model, seg, frames))
-                except ItemRetry as exc:
-                    retry.append(f"{seg['start']:.1f}-{seg['end']:.1f}s: {exc}")
-                    continue
-                finally:
-                    shutil.rmtree(seg_scratch, ignore_errors=True)
-                _save_state(state_path, state)
-            for seg in state["segments"]:
-                if seg.get("verdict") == "kept" and not seg.get("clip_id"):
-                    body = _clip(aid, pdata, seg, model, ctx)
-                    stamp = _embed_clip(body, seg, source, scratch, spec, ctx)
-                    seg.update(_publish(body, ctx))
-                    if stamp and seg.get("clip_id"):
-                        emb.remember(ctx, seg["clip_id"], stamp)
-                    _save_state(state_path, state)
+            state_path = ctx.work_dir / STATE_DIR / f"{aid}.json"
+            return segment_parent(result, aid, pdata, stamp, duration, spec, ctx, win,
+                                  source, scratch, state_path)  # fmt: skip
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-        if retry:
-            raise ItemRetry(
-                f"{len(retry)} segment(s) got no usable verdict (rest checkpointed): {retry[0]}"
-            )
-        segs = state["segments"]
-        kept = [s for s in segs if s.get("verdict") == "kept"]
-        return {
-            **result,
-            "model": spec.model or DEFAULT_MODEL,
-            "scenes": state.get("scenes", 0),
-            "silences": state.get("silences", 0),
-            "proposed": len(segs),
-            "kept": len(kept),
-            "clips": [
-                {
-                    k: s.get(k)
-                    for k in ("clip_id", "start", "end", "outcome", "caption", "embedding", "error")
-                    if s.get(k) is not None
-                }
-                for s in kept
-            ],  # fmt: skip
-            "rejected": [
-                {"start": s["start"], "end": s["end"], "reason": s.get("reason")}
-                for s in segs
-                if s.get("verdict") != "kept"
-            ],
-        }
 
     # ---- result ------------------------------------------------------------------
     def finalize(
@@ -455,6 +392,82 @@ class ClipSegment(JobKind):
                     + (f"; ... {more} more in the report" if more > 0 else "")
                 )
         return Output(paths=[str(out)], summary="\n".join([head, *detail]))
+
+
+# ---- one parent's segmentation ----------------------------------------------------
+def segment_parent(
+    result: dict[str, Any], aid: str, pdata: dict[str, Any], stamp: dict[str, Any],
+    duration: float, spec: JobSpec, ctx: JobContext, win: dict[str, float],
+    source: Any, scratch: Path, state_path: Path,
+) -> dict[str, Any]:  # fmt: skip
+    """Analyse, judge and publish the clips of one long, validated parent video, checkpointing
+    in ``state_path``. ``source()`` returns the local copy of the parent's file (made on first
+    need; the caller owns it and ``scratch``)."""
+    state = _load_state(state_path, stamp, _settings(spec, win))
+    if state.get("segments") is None:
+        with ctx.phase("analysis"):
+            scenes, silences = _analyse(source(), duration, spec, ctx)
+        state["segments"] = [
+            {"start": s, "end": e, "cut": cut}
+            for s, e, cut in propose(duration, scenes, silences, **win)
+        ]
+        state["scenes"], state["silences"] = len(scenes), len(silences)
+        _save_state(state_path, state)
+    model = spec.model or DEFAULT_MODEL
+    retry: list[str] = []
+    for seg in state["segments"]:
+        if seg.get("verdict") is not None:
+            continue
+        if ctx.stop.is_set():
+            raise JobStopped
+        seg_scratch = scratch / f"seg_{seg['start']:.2f}"
+        try:
+            frames = _frames(source(), seg, seg_scratch, int(win["frames"]), ctx)
+            if not frames:
+                seg.update(verdict="rejected", reason="no frames could be extracted")
+            else:
+                seg.update(_judge(spec, ctx, model, seg, frames))
+        except ItemRetry as exc:
+            retry.append(f"{seg['start']:.1f}-{seg['end']:.1f}s: {exc}")
+            continue
+        finally:
+            shutil.rmtree(seg_scratch, ignore_errors=True)
+        _save_state(state_path, state)
+    for seg in state["segments"]:
+        if seg.get("verdict") == "kept" and not seg.get("clip_id"):
+            body = _clip(aid, pdata, seg, model, ctx)
+            emb_stamp = _embed_clip(body, seg, source, scratch, spec, ctx)
+            seg.update(_publish(body, ctx))
+            if emb_stamp and seg.get("clip_id"):
+                emb.remember(ctx, seg["clip_id"], emb_stamp)
+            _save_state(state_path, state)
+    if retry:
+        raise ItemRetry(
+            f"{len(retry)} segment(s) got no usable verdict (rest checkpointed): {retry[0]}"
+        )
+    segs = state["segments"]
+    kept = [s for s in segs if s.get("verdict") == "kept"]
+    return {
+        **result,
+        "model": spec.model or DEFAULT_MODEL,
+        "scenes": state.get("scenes", 0),
+        "silences": state.get("silences", 0),
+        "proposed": len(segs),
+        "kept": len(kept),
+        "clips": [
+            {
+                k: s.get(k)
+                for k in ("clip_id", "start", "end", "outcome", "caption", "embedding", "error")
+                if s.get(k) is not None
+            }
+            for s in kept
+        ],  # fmt: skip
+        "rejected": [
+            {"start": s["start"], "end": s["end"], "reason": s.get("reason")}
+            for s in segs
+            if s.get("verdict") != "kept"
+        ],
+    }
 
 
 # ---- segmentation ------------------------------------------------------------------

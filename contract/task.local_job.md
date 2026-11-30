@@ -232,6 +232,28 @@ cosine similarity in the note and the report).
 - **Note/report**: model + dims, records scanned, embedded, skipped-current, held (with
   reasons), failed, wall time, and the probe rankings.
 
+## `prep_assets` (a folder fully prepped in one pass)
+
+`inputs` are media folders under a named root; `model` (optional) is the frame describer,
+default `muse-glimmer:30b` (the embedding model is refused there); `output` is a `.json`
+report. One work item per image/video, decoded once; every stage reads the same local copy
+and the tagging frames are reused for the embedding's description:
+
+1. **tags**: `vision_tag`'s caption/tags into `<folder>/tags.jsonl` (same record, stamps, TOC
+   entry), then hashed, probed and upserted as `record.media_asset` as `catalog_publish` does;
+2. **segments**: videos longer than `params.segment_min_sec` (default 120) go through
+   `clip_segment` (`params.segment` carries its params); shorter ones are `short`;
+3. **transcript** (`params.transcribe`, default false; `params.transcription_model`, default
+   `large-v3`): `transcript = {text, segments: [{start_s, end_s, text}], model_id, generated_at}`;
+4. **embeddings**: `embed_assets` for the asset and its clips (`params.embed_frames`, default 4).
+
+`params` also: `org` / `orgs` (as `catalog_publish`; unmapped footage is tagged but held from
+the catalog), `video_frames`, `max_tags`, `prompt`, `recursive`, `prefetch` (default true).
+A stage whose output exists is skipped (unchanged tagged index record, unchanged published
+record, finished segmentation state of any earlier job, current embedding). A stage failure
+is recorded on the asset (`stages.<name> = "failed: ..."`), later independent stages still
+run, and the asset is retried from the checkpoint on the next attempt.
+
 ## What the runner writes
 
 | what | call |
