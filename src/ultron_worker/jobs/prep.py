@@ -668,7 +668,15 @@ def _write_indexes(
             "skipped": sum(1 for r in records if "skipped" in r),
             "failed": sum(1 for r in records if "failed" in r),
         }
-        write_records(path, {}, records)
+        header = {
+            "job": "prep_assets",
+            "task_id": ctx.task_id,
+            "model": model,
+            "generated_at": _now(),
+            **{k: counts[k] for k in ("tagged", "skipped", "failed")},
+            "media_roots": sorted({r["root"] for r in records if "root" in r}),
+        }  # vision_tag's header for a .json index; a .jsonl index has none
+        write_records(path, header, records)
         catalog_notes.append(
             update_catalog(
                 roots,
@@ -688,7 +696,10 @@ def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
     Either way it must resolve inside the allowed roots (a linked index is refused)."""
     roots: MediaRoots = ctx.media_roots
     where = roots.resolve(root, f"{CATALOG_DIR}/{TOC_NAME}")
-    toc = ctx.allowed(where, what="catalog") if where else None
+    try:
+        toc = ctx.allowed(where, what="catalog") if where else None
+    except JobError:  # the allowlist covers the folder, not its root's catalog
+        toc = None
     if toc is not None and toc.is_file():
         try:
             entries = read_index(toc)
@@ -704,8 +715,12 @@ def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
             if (got.casefold() if fold else got) != want or not isinstance(ref, str) or not ref:
                 continue
             target = ref if is_absolute(ref) else roots.resolve(root, ref)
-            if target:
-                return ctx.allowed(target, what="folder index")
+            if not target:
+                continue
+            path = ctx.allowed(target, what="folder index")
+            if _same(path.parent) == _same(toc.parent):
+                continue  # a generated catalog file (the inbox watcher's index): not ours to write
+            return path
     return ctx.allowed(folder / INDEX_NAME, what="folder index")
 
 

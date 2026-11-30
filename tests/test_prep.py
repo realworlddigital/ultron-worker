@@ -288,3 +288,23 @@ def test_a_cancel_keeps_the_tags_written_so_far(env) -> None:
     assert fired and set(_index(env.folder)) == {"bench.png"}
     assert _index(env.folder)["bench.png"]["caption"] == CAPTION
     assert not list((env.runner.cfg.state_dir / "jobs" / "t1").glob("frames/*"))  # no prefetch left
+
+
+def test_the_inbox_watchers_generated_index_is_never_taken_over(env) -> None:
+    base = env.folder.parents[1]
+    (base / "_index").mkdir()
+    toc = {"root": ROOT, "folder": FOLDER, "index": "_index/inbox.jsonl"}
+    (base / "_index" / "catalog.jsonl").write_text(json.dumps(toc) + "\n")
+    (base / "_index" / "inbox.jsonl").write_text("")
+    env.run()
+    assert set(_index(env.folder)) == {"bench.png", "short.mp4", "keynote.mp4"}
+    assert (base / "_index" / "inbox.jsonl").read_text() == ""
+
+
+def test_an_allowlist_without_the_roots_catalog_still_preps(env, cfg) -> None:
+    env.runner.cfg = replace(
+        env.runner.cfg, allowed_roots=(env.folder, cfg.allowed_roots[0] / "out")
+    )
+    _, report = env.run(orgs={})  # no TOC entry can be written either: noted, not fatal
+    assert set(_index(env.folder)) == {"bench.png", "short.mp4", "keynote.mp4"}
+    assert report["totals"]["assets"] == 3
