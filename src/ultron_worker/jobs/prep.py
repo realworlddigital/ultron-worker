@@ -46,6 +46,7 @@ from ..catalog import (
     stamp_matches,
     update_catalog,
 )
+from ..inbox import INDEX_NAME as INBOX_INDEX
 from ..inbox import sha256
 from ..media import MediaRoots, is_absolute, load_index, read_index
 from . import register
@@ -724,7 +725,7 @@ def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
             if not target:
                 continue
             path = ctx.allowed(target, what="folder index")
-            if _same(path.parent) == _same(toc.parent):
+            if _same(path) == _same(toc.parent / INBOX_INDEX):
                 raise JobError(
                     f"{root}/{rel} is catalogued by a generated index ({ref}: the inbox "
                     "watcher's); prep the folders its media is filed into instead"

@@ -293,9 +293,9 @@ def test_a_cancel_keeps_the_tags_written_so_far(env) -> None:
 def test_the_inbox_watchers_folder_is_refused(env) -> None:
     base = env.folder.parents[1]
     (base / "_index").mkdir()
-    toc = {"root": ROOT, "folder": FOLDER, "index": "_index/inbox.jsonl"}
+    toc = {"root": ROOT, "folder": FOLDER, "index": "_index/inbox-tags.jsonl"}
     (base / "_index" / "catalog.jsonl").write_text(json.dumps(toc) + "\n")
-    (base / "_index" / "inbox.jsonl").write_text("")
+    (base / "_index" / "inbox-tags.jsonl").write_text("")
     env.run(status="needs_david")
     assert "generated index" in json.dumps(env.bb.events)
     assert not (env.folder / "tags.jsonl").exists() and not env.bb.assets
@@ -329,3 +329,18 @@ def test_the_report_never_replaces_another_file(env) -> None:
     assert index.read_text() == json.dumps({"items": []})
     env.run("t2")
     env.run("t3", output=env.runner.cfg.allowed_roots[0] / "out" / "t2.json")  # its own: rewritten
+
+
+def test_a_vision_tag_index_kept_under_index_is_used(env) -> None:
+    base = env.folder.parents[1]
+    (base / "_index").mkdir()
+    toc = {"root": ROOT, "folder": FOLDER, "index": "_index/prep-folder.jsonl"}
+    (base / "_index" / "catalog.jsonl").write_text(json.dumps(toc) + "\n")
+    env.run()
+    lines = (base / "_index" / "prep-folder.jsonl").read_text().splitlines()
+    assert {Path(json.loads(r)["relpath"]).name for r in lines} == {
+        "bench.png",
+        "short.mp4",
+        "keynote.mp4",
+    }
+    assert not (env.folder / "tags.jsonl").exists()
