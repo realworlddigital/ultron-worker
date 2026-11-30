@@ -38,9 +38,16 @@ from pathlib import Path
 from typing import Any
 
 from .. import embedding as emb
-from ..catalog import CATALOG_DIR, file_stamp, has_stamp, stamp_matches, update_catalog
+from ..catalog import (
+    CATALOG_DIR,
+    TOC_NAME,
+    file_stamp,
+    has_stamp,
+    stamp_matches,
+    update_catalog,
+)
 from ..inbox import sha256
-from ..media import MediaRoots, load_index
+from ..media import MediaRoots, is_absolute, load_index, read_index
 from . import register
 from .base import (
     SCRATCH_DIR,
@@ -67,6 +74,7 @@ from .publish import (
     _org_for,
     _orgs,
     _probe,
+    _same,
     _technical,
     _upsert,
 )
@@ -110,8 +118,12 @@ class _Decoded:
     """One asset's bytes as every stage sees them: the local copy (made once, or taken from
     the prefetch), and the last frame sample (reused when a stage asks for the same count)."""
 
-    def __init__(self, path: Path, media: str, scratch: Path, key: str, ctx: JobContext) -> None:
+    def __init__(
+        self, path: Path, media: str, scratch: Path, key: str, stamp: dict[str, Any],
+        ctx: JobContext,
+    ) -> None:  # fmt: skip
         self.path, self.media, self.scratch, self.key, self.ctx = path, media, scratch, key, ctx
+        self.stamp = stamp  # the file as this item stat-ed it: a prefetch of other bytes is unused
         self._local: Path | None = None
         self._frames: tuple[int, list[Path]] | None = None
 
@@ -125,7 +137,9 @@ class _Decoded:
             if pending is not None:
                 with self.ctx.phase("prefetch_wait"):
                     pending[0].join()
-            if not (pending and pending[1].get("ok") and local.is_file()):
+            fresh = pending and pending[1].get("ok") and pending[1].get("stamp") == self.stamp
+            if not (fresh and local.is_file()):
+                local.unlink(missing_ok=True)
                 with self.ctx.phase("copy"):
                     VisionTag()._copy(self.path, local, self.ctx)
             self._local = local
@@ -229,7 +243,9 @@ class PrepAssets(JobKind):
             folder = ctx.allowed(raw, what="input")
             root, rel = roots.relativize(folder)  # type: ignore[misc]
             label = f"{root}/{rel}" if rel else root
-            index = folder / INDEX_NAME
+            index = _folder_index(root, rel, folder, ctx)
+            if _same(index) == _same(ctx.allowed(spec.output, what="output target")):
+                raise JobError(f"output target {spec.output!r} is a folder index it would replace")
             if index.is_file():
                 try:
                     recs = load_index(index, roots)
@@ -276,7 +292,7 @@ class PrepAssets(JobKind):
             raise ItemFailed(f"unreadable file: {exc}") from exc
         self._prefetch_next(item, spec, ctx)
         scratch = _scratch(ctx, item.key)
-        dec = _Decoded(path, p["media"], scratch, item.key, ctx)
+        dec = _Decoded(path, p["media"], scratch, item.key, stamp, ctx)
         res: dict[str, Any] = {"path": item.label, "folder": p["folder"], "media": p["media"]}
         stages: dict[str, str] = {}
         retry: list[str] = []
@@ -514,10 +530,11 @@ class PrepAssets(JobKind):
                 return
         scratch = _scratch(ctx, nxt.key)
         local = scratch / f"source{path.suffix.lower()}"
-        box: dict[str, bool] = {}
+        box: dict[str, Any] = {}
 
         def run() -> None:
             try:
+                box["stamp"] = file_stamp(path)  # before reading, as the item's own stat
                 scratch.mkdir(parents=True, exist_ok=True)
                 VisionTag()._copy(path, local, ctx)
                 box["ok"] = True
@@ -645,6 +662,33 @@ class PrepAssets(JobKind):
                 )
         lines += catalog_notes
         return Output(paths=[str(out), *by_index], summary="\n".join(lines))
+
+
+def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
+    """The folder's own index: the one the TOC registers for exactly this folder (any name,
+    so an earlier vision_tag index keeps its catalog entry), else ``<folder>/tags.jsonl``.
+    Either way it must resolve inside the allowed roots (a linked index is refused)."""
+    roots: MediaRoots = ctx.media_roots
+    where = roots.resolve(root, f"{CATALOG_DIR}/{TOC_NAME}")
+    toc = ctx.allowed(where, what="catalog") if where else None
+    if toc is not None and toc.is_file():
+        try:
+            entries = read_index(toc)
+        except (OSError, ValueError) as exc:
+            raise JobError(f"catalog {str(toc)!r} can't be read: {exc}") from exc
+        name = roots.lookup(root)
+        fold = roots.folds[name] if name else False
+        want = rel.strip("/").casefold() if fold else rel.strip("/")
+        for entry in entries:
+            ref, got = entry.get("index"), str(entry.get("folder") or "").strip("/")
+            if roots.lookup(str(entry.get("root") or root)) != name:
+                continue
+            if (got.casefold() if fold else got) != want or not isinstance(ref, str) or not ref:
+                continue
+            target = ref if is_absolute(ref) else roots.resolve(root, ref)
+            if target:
+                return ctx.allowed(target, what="folder index")
+    return ctx.allowed(folder / INDEX_NAME, what="folder index")
 
 
 def _complete(state: dict[str, Any]) -> bool:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
+import threading
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -67,7 +69,9 @@ def env(make, cfg, tmp_path, videos, long_take, monkeypatch):  # noqa: F811
 
     def counted(self, path, local, ctx):
         copies[Path(path).name] += 1
-        return real_copy(self, path, local, ctx)
+        real_copy(self, path, local, ctx)
+        if e.after_copy:
+            e.after_copy(Path(path))
 
     monkeypatch.setattr(VisionTag, "_copy", counted)
     config = replace(cfg, media_roots=((ROOT, str(base)),))
@@ -76,8 +80,9 @@ def env(make, cfg, tmp_path, videos, long_take, monkeypatch):  # noqa: F811
         ollama = PrepGlimmer()
         runner, bb, _ = make(ollama=ollama, config=config)
 
-        def run(self, tid="t1", *, status="done", model="muse-glimmer:30b", add=True, **params):
-            out = tmp_path / "out" / f"{tid}.json"
+        def run(self, tid="t1", *, status="done", model="muse-glimmer:30b", add=True,
+                output=None, **params):  # fmt: skip
+            out = output or tmp_path / "out" / f"{tid}.json"
             if add:
                 self.bb.add(tid, kind="prep_assets", model=model, inputs=[f"{ROOT}/{FOLDER}"],
                             output=str(out), params={"orgs": ORGS, **params})  # fmt: skip
@@ -88,7 +93,7 @@ def env(make, cfg, tmp_path, videos, long_take, monkeypatch):  # noqa: F811
             return (notes[-1] if notes else None), report
 
     e = Env()
-    e.folder, e.copies = folder, copies
+    e.folder, e.copies, e.after_copy = folder, copies, None
     return e
 
 
@@ -212,3 +217,59 @@ def test_unmapped_footage_is_tagged_but_held_from_the_catalog(env) -> None:
     assert set(_index(env.folder)) == {"bench.png", "short.mp4", "keynote.mp4"}
     assert all(a["stages"]["publish"].startswith("held: org") for a in report["assets"])
     assert report["totals"]["skipped"] == 3
+
+
+def test_a_video_replaced_after_its_prefetch_is_read_again(env) -> None:
+    def replace_once(path: Path) -> None:
+        if path.name == "keynote.mp4" and threading.current_thread().name.endswith("prefetch"):
+            env.after_copy = None
+            with path.open("ab") as fh:
+                fh.write(b"\0" * 64)  # the take is replaced after the prefetch read it
+
+    env.after_copy = replace_once
+    env.run()
+    assert env.copies["keynote.mp4"] == 2  # the stale prefetch is never used
+    rec = _index(env.folder)["keynote.mp4"]
+    data = (env.folder / "keynote.mp4").read_bytes()
+    assert rec["content_hash"] == "sha256:" + hashlib.sha256(data).hexdigest()
+    assert rec["size_bytes"] == len(data)
+
+
+def test_the_folder_index_registered_in_the_toc_is_kept(env) -> None:
+    base = env.folder.parents[1]
+    (base / "_index").mkdir()
+    toc = {"root": ROOT, "folder": FOLDER, "index": f"{FOLDER}/cape.json"}
+    (base / "_index" / "catalog.jsonl").write_text(json.dumps(toc) + "\n")
+    png = env.folder / "bench.png"
+    old = {
+        "root": ROOT,
+        "relpath": f"{FOLDER}/bench.png",
+        "media": "image",
+        "caption": "old",
+        "tags": ["bench"],
+        "size_bytes": png.stat().st_size,
+        "mtime": png.stat().st_mtime,
+    }
+    (env.folder / "cape.json").write_text(json.dumps({"items": [old]}))
+    env.run("t0", status="needs_david", output=env.folder / "cape.json")
+    assert "folder index it would replace" in json.dumps(env.bb.events)
+    _, report = env.run()
+    assert not (env.folder / "tags.jsonl").exists()
+    items = {
+        Path(r["relpath"]).name: r
+        for r in json.loads((env.folder / "cape.json").read_text())["items"]
+    }
+    assert set(items) == {"bench.png", "short.mp4", "keynote.mp4"}
+    assert items["bench.png"]["caption"] == "old"  # unchanged since tagged: not re-tagged
+    assert report["totals"]["tags_current"] == 1 and report["totals"]["tagged"] == 2
+
+
+def test_a_linked_index_outside_the_allowed_roots_is_refused(env, tmp_path_factory) -> None:
+    outside = tmp_path_factory.mktemp("private") / "tags.jsonl"
+    private = json.dumps({"root": ROOT, "relpath": "x.png", "caption": "secret", "tags": ["x"]})
+    outside.write_text(private + "\n")
+    (env.folder / "tags.jsonl").symlink_to(outside)
+    env.run(status="needs_david")
+    assert "outside runner.allowed_roots" in json.dumps(env.bb.events)
+    assert outside.read_text() == private + "\n"  # never read into, nor written from, the job
+    assert not (env.folder.parents[1] / "_index").exists()
