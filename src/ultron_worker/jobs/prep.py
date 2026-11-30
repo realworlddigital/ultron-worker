@@ -214,6 +214,8 @@ class PrepAssets(JobKind):
             raise JobError(f"output target {str(out)!r} must be a .json report file")
         if out.name == INDEX_NAME or out.parent.name == CATALOG_DIR:
             raise JobError(f"output target {str(out)!r} would overwrite a catalog file")
+        if out.is_file() and not _prep_report(out):
+            raise JobError(f"output target {str(out)!r} exists and is not a prep_assets report")
         for raw in spec.inputs:
             p = ctx.allowed(raw, what="input")
             if not p.is_dir():
@@ -696,10 +698,14 @@ def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
     Either way it must resolve inside the allowed roots (a linked index is refused)."""
     roots: MediaRoots = ctx.media_roots
     where = roots.resolve(root, f"{CATALOG_DIR}/{TOC_NAME}")
-    try:
-        toc = ctx.allowed(where, what="catalog") if where else None
-    except JobError:  # the allowlist covers the folder, not its root's catalog
-        toc = None
+    toc = None
+    if where:
+        try:
+            ctx.allowed(Path(where).parent, what="catalog folder")
+        except JobError:  # the allowlist covers the folder, not its root's catalog
+            where = None
+    if where:
+        toc = ctx.allowed(where, what="catalog")  # a catalog linked out of the roots is refused
     if toc is not None and toc.is_file():
         try:
             entries = read_index(toc)
@@ -719,9 +725,20 @@ def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
                 continue
             path = ctx.allowed(target, what="folder index")
             if _same(path.parent) == _same(toc.parent):
-                continue  # a generated catalog file (the inbox watcher's index): not ours to write
+                raise JobError(
+                    f"{root}/{rel} is catalogued by a generated index ({ref}: the inbox "
+                    "watcher's); prep the folders its media is filed into instead"
+                )
             return path
     return ctx.allowed(folder / INDEX_NAME, what="folder index")
+
+
+def _prep_report(path: Path) -> bool:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and doc.get("kind") == "prep_assets"
 
 
 def _complete(state: dict[str, Any]) -> bool:

@@ -252,7 +252,7 @@ def test_the_folder_index_registered_in_the_toc_is_kept(env) -> None:
     }
     (env.folder / "cape.json").write_text(json.dumps({"items": [old]}))
     env.run("t0", status="needs_david", output=env.folder / "cape.json")
-    assert "folder index it would replace" in json.dumps(env.bb.events)
+    assert "not a prep_assets report" in json.dumps(env.bb.events)
     _, report = env.run()
     assert not (env.folder / "tags.jsonl").exists()
     items = {
@@ -290,15 +290,16 @@ def test_a_cancel_keeps_the_tags_written_so_far(env) -> None:
     assert not list((env.runner.cfg.state_dir / "jobs" / "t1").glob("frames/*"))  # no prefetch left
 
 
-def test_the_inbox_watchers_generated_index_is_never_taken_over(env) -> None:
+def test_the_inbox_watchers_folder_is_refused(env) -> None:
     base = env.folder.parents[1]
     (base / "_index").mkdir()
     toc = {"root": ROOT, "folder": FOLDER, "index": "_index/inbox.jsonl"}
     (base / "_index" / "catalog.jsonl").write_text(json.dumps(toc) + "\n")
     (base / "_index" / "inbox.jsonl").write_text("")
-    env.run()
-    assert set(_index(env.folder)) == {"bench.png", "short.mp4", "keynote.mp4"}
-    assert (base / "_index" / "inbox.jsonl").read_text() == ""
+    env.run(status="needs_david")
+    assert "generated index" in json.dumps(env.bb.events)
+    assert not (env.folder / "tags.jsonl").exists() and not env.bb.assets
+    assert (base / "_index" / "catalog.jsonl").read_text() == json.dumps(toc) + "\n"
 
 
 def test_an_allowlist_without_the_roots_catalog_still_preps(env, cfg) -> None:
@@ -308,3 +309,23 @@ def test_an_allowlist_without_the_roots_catalog_still_preps(env, cfg) -> None:
     _, report = env.run(orgs={})  # no TOC entry can be written either: noted, not fatal
     assert set(_index(env.folder)) == {"bench.png", "short.mp4", "keynote.mp4"}
     assert report["totals"]["assets"] == 3
+
+
+def test_a_catalog_linked_out_of_the_roots_is_refused(env, tmp_path_factory) -> None:
+    outside = tmp_path_factory.mktemp("elsewhere") / "catalog.jsonl"
+    outside.write_text(json.dumps({"root": ROOT, "folder": "x", "index": "x/tags.jsonl"}) + "\n")
+    (env.folder.parents[1] / "_index").mkdir()
+    (env.folder.parents[1] / "_index" / "catalog.jsonl").symlink_to(outside)
+    env.run(status="needs_david")
+    assert "outside runner.allowed_roots" in json.dumps(env.bb.events)
+    assert not (env.folder / "tags.jsonl").exists()
+
+
+def test_the_report_never_replaces_another_file(env) -> None:
+    index = env.folder / "cape.json"
+    index.write_text(json.dumps({"items": []}))
+    env.run(status="needs_david", output=index)
+    assert "is not a prep_assets report" in json.dumps(env.bb.events)
+    assert index.read_text() == json.dumps({"items": []})
+    env.run("t2")
+    env.run("t3", output=env.runner.cfg.allowed_roots[0] / "out" / "t2.json")  # its own: rewritten
