@@ -273,3 +273,18 @@ def test_a_linked_index_outside_the_allowed_roots_is_refused(env, tmp_path_facto
     assert "outside runner.allowed_roots" in json.dumps(env.bb.events)
     assert outside.read_text() == private + "\n"  # never read into, nor written from, the job
     assert not (env.folder.parents[1] / "_index").exists()
+
+
+def test_a_cancel_keeps_the_tags_written_so_far(env) -> None:
+    fired: list[int] = []
+
+    def hook(i: int, call: dict) -> None:
+        if not fired and call["prompt"].startswith("These images are frames"):
+            fired.append(i)  # bench.png (the first asset) is being embedded
+            env.runner.act("cancel", "t1")
+
+    env.ollama.hook = hook
+    env.run(status="in_progress")  # halted at 1/3; the next tick closes the card
+    assert fired and set(_index(env.folder)) == {"bench.png"}
+    assert _index(env.folder)["bench.png"]["caption"] == CAPTION
+    assert not list((env.runner.cfg.state_dir / "jobs" / "t1").glob("frames/*"))  # no prefetch left

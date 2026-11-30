@@ -547,18 +547,17 @@ class PrepAssets(JobKind):
         pending[nxt.key] = (thread, box)
 
     # ---- result ------------------------------------------------------------------
+    def abandon(
+        self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
+    ) -> None:
+        _stop_prefetch(ctx)
+        _write_indexes(spec, results, ctx)  # what was tagged before the cancel stays tagged
+
     def finalize(
         self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
     ) -> Output:
-        for key, (thread, _) in list(ctx.cache.get(PREFETCH, {}).items()):
-            thread.join()
-            shutil.rmtree(_scratch(ctx, key), ignore_errors=True)
-        ctx.cache[PREFETCH] = {}
-        roots: MediaRoots = ctx.media_roots
+        _stop_prefetch(ctx)
         out = ctx.allowed(spec.output, what="output target")
-        model = describer(spec)
-        by_index: dict[str, list[dict[str, Any]]] = {}
-        folders: dict[str, str] = {}
         totals = dict.fromkeys(
             ("assets", "tagged", "tags_current", "published", "segmented", "segments_current",
              "short", "clips", "transcribed", "embedded", "embeddings_current", "skipped",
@@ -566,14 +565,7 @@ class PrepAssets(JobKind):
         named: dict[str, list[str]] = {"skipped": [], "failed": []}
         rows = []
         for item, res in results:
-            p = item.payload
             totals["assets"] += 1
-            folders[p["index"]] = p["folder_path"]
-            rec = res.get("index_record")
-            if rec is None:  # the runner's record of an item that raised before any stage
-                why = res.get("skipped") or res.get("failed") or "not processed"
-                rec = {**_location(Path(p["path"]), ctx), "media": p["media"], "skipped": why}
-            by_index.setdefault(p["index"], []).append(rec)
             stages = res.get("stages") or {}
             words = {k: str(v).split(":")[0] for k, v in stages.items()}
             totals["tagged"] += words.get("tags") == "tagged"
@@ -597,41 +589,12 @@ class PrepAssets(JobKind):
                 named["skipped"].append(f"{item.label} ({why})")
             rows.append({k: v for k, v in res.items() if k != "index_record"} | {
                 "path": item.label})  # fmt: skip
-        catalog_notes = []
-        for index, recs in by_index.items():
-            path = Path(index)
-            earlier = []
-            if path.is_file():
-                try:
-                    earlier = [
-                        r if is_tag_record(r) else _failed(r) for r in load_index(path, roots)
-                    ]
-                except (OSError, ValueError) as exc:
-                    raise JobError(f"index {index!r} can't be read: {exc}") from exc
-            this_pass = [r if is_tag_record(r) else _failed(r) for r in recs]
-            records = roots.merge(earlier, this_pass)
-            counts = {
-                "files": len(records),
-                "tagged": sum(1 for r in records if "skipped" not in r and "failed" not in r),
-                "skipped": sum(1 for r in records if "skipped" in r),
-                "failed": sum(1 for r in records if "failed" in r),
-            }
-            write_records(path, {}, records)
-            catalog_notes.append(
-                update_catalog(
-                    roots,
-                    lambda ref: ctx.allowed(ref, what="catalog folder"),
-                    index_path=path,
-                    folder_path=Path(folders[index]),
-                    counts=counts,
-                    model=model,
-                )
-            )
+        catalog_notes, indexes = _write_indexes(spec, results, ctx)
         threshold = _threshold(spec)
         report = {
             "kind": self.name,
             "task_id": ctx.task_id,
-            "describer": model,
+            "describer": describer(spec),
             "embedding_model": ctx.cache.get("embed.model_id", emb.MODEL),
             "dims": emb.DIMS,
             "segment_min_sec": threshold,
@@ -661,7 +624,62 @@ class PrepAssets(JobKind):
                     f"{what}: {len(named[key])}: " + "; ".join(named[key][:NAMED_MAX]) + tail
                 )
         lines += catalog_notes
-        return Output(paths=[str(out), *by_index], summary="\n".join(lines))
+        return Output(paths=[str(out), *indexes], summary="\n".join(lines))
+
+
+def _stop_prefetch(ctx: JobContext) -> None:
+    for key, (thread, _) in list(ctx.cache.get(PREFETCH, {}).items()):
+        thread.join()
+        shutil.rmtree(_scratch(ctx, key), ignore_errors=True)
+    ctx.cache[PREFETCH] = {}
+
+
+def _write_indexes(
+    spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
+) -> tuple[list[str], list[str]]:
+    """Merge this pass's records into each folder index (vision_tag's rules) and its TOC entry;
+    returns the catalog notes and the index paths."""
+    roots: MediaRoots = ctx.media_roots
+    model = describer(spec)
+    by_index: dict[str, list[dict[str, Any]]] = {}
+    folders: dict[str, str] = {}
+    for item, res in results:
+        p = item.payload
+        folders[p["index"]] = p["folder_path"]
+        rec = res.get("index_record")
+        if rec is None:  # the runner's record of an item that raised before any stage
+            why = res.get("skipped") or res.get("failed") or "not processed"
+            rec = {**_location(Path(p["path"]), ctx), "media": p["media"], "skipped": why}
+        by_index.setdefault(p["index"], []).append(rec)
+    catalog_notes = []
+    for index, recs in by_index.items():
+        path = Path(index)
+        earlier = []
+        if path.is_file():
+            try:
+                earlier = [r if is_tag_record(r) else _failed(r) for r in load_index(path, roots)]
+            except (OSError, ValueError) as exc:
+                raise JobError(f"index {index!r} can't be read: {exc}") from exc
+        this_pass = [r if is_tag_record(r) else _failed(r) for r in recs]
+        records = roots.merge(earlier, this_pass)
+        counts = {
+            "files": len(records),
+            "tagged": sum(1 for r in records if "skipped" not in r and "failed" not in r),
+            "skipped": sum(1 for r in records if "skipped" in r),
+            "failed": sum(1 for r in records if "failed" in r),
+        }
+        write_records(path, {}, records)
+        catalog_notes.append(
+            update_catalog(
+                roots,
+                lambda ref: ctx.allowed(ref, what="catalog folder"),
+                index_path=path,
+                folder_path=Path(folders[index]),
+                counts=counts,
+                model=model,
+            )
+        )
+    return catalog_notes, list(by_index)
 
 
 def _folder_index(root: str, rel: str, folder: Path, ctx: JobContext) -> Path:
