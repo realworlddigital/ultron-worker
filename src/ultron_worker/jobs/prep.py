@@ -32,6 +32,7 @@ import hashlib
 import json
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -52,6 +53,7 @@ from ..media import MediaRoots, is_absolute, load_index, read_index
 from . import register
 from .base import (
     SCRATCH_DIR,
+    CopyFailed,
     ItemFailed,
     ItemRetry,
     JobContext,
@@ -101,6 +103,10 @@ TRANSCRIPTION_MODEL = "large-v3"
 NAMED_MAX = 20
 STAGES = ("tags", "publish", "segments", "transcript", "embeddings")
 KNOWN, NEXT, PREFETCH = "prep.known", "prep.next", "prep.prefetch"
+BETWEEN = "prep.between"  # when the last item returned; None while one is running
+# A prefetch nobody claims this long after an item returned belongs to a halted run (a stop or
+# pause ends the run at the item boundary without telling the kind): its copy is killed.
+PREFETCH_ORPHAN_SECONDS = 60.0
 
 
 class _LocalCopy(VisionTag):
@@ -140,7 +146,10 @@ class _Decoded:
                     pending[0].join()
             fresh = pending and pending[1].get("ok") and pending[1].get("stamp") == self.stamp
             if not (fresh and local.is_file()):
-                local.unlink(missing_ok=True)
+                try:
+                    local.unlink(missing_ok=True)
+                except OSError as exc:  # still held open (Windows) by a copy that hasn't died
+                    raise CopyFailed(f"copy to scratch failed: stale scratch copy: {exc}") from exc
                 with self.ctx.phase("copy"):
                     VisionTag()._copy(self.path, local, self.ctx)
             self._local = local
@@ -293,6 +302,7 @@ class PrepAssets(JobKind):
             stamp = file_stamp(path)  # before reading: a changed file is prepped again
         except OSError as exc:
             raise ItemFailed(f"unreadable file: {exc}") from exc
+        ctx.cache[BETWEEN] = None
         self._prefetch_next(item, spec, ctx)
         scratch = _scratch(ctx, item.key)
         dec = _Decoded(path, p["media"], scratch, item.key, stamp, ctx)
@@ -339,6 +349,7 @@ class PrepAssets(JobKind):
         finally:
             dec.drop_prefetch()
             shutil.rmtree(scratch, ignore_errors=True)
+            ctx.cache[BETWEEN] = time.monotonic()
 
     def _done(
         self, res: dict[str, Any], stages: dict[str, str], retry: list[str]
@@ -539,7 +550,7 @@ class PrepAssets(JobKind):
             try:
                 box["stamp"] = file_stamp(path)  # before reading, as the item's own stat
                 scratch.mkdir(parents=True, exist_ok=True)
-                VisionTag()._copy(path, local, ctx)
+                VisionTag()._copy(path, local, replace(ctx, stop=_PrefetchStop(ctx)))
                 box["ok"] = True
             except Exception:  # noqa: BLE001 (the item copies it again itself and reports it)
                 with contextlib.suppress(OSError):
@@ -628,6 +639,19 @@ class PrepAssets(JobKind):
                 )
         lines += catalog_notes
         return Output(paths=[str(out), *indexes], summary="\n".join(lines))
+
+
+class _PrefetchStop(threading.Event):
+    """The prefetch copy's stop: the runner's, or the run having halted between items."""
+
+    def __init__(self, ctx: JobContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+    def is_set(self) -> bool:
+        between = self.ctx.cache.get(BETWEEN)
+        orphaned = between is not None and time.monotonic() - between > PREFETCH_ORPHAN_SECONDS
+        return orphaned or self.ctx.stop.is_set()
 
 
 def _stop_prefetch(ctx: JobContext) -> None:
