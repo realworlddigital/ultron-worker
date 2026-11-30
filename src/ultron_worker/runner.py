@@ -47,7 +47,8 @@ from .jobs.base import (
     sweep_scratch,
 )
 from .ollama import Ollama, OllamaModelMissing, OllamaUnavailable
-from .state import StatusBoard, Store, now_iso
+from .stages import StageTracker
+from .state import STAGES_KEY, StatusBoard, Store, now_iso
 
 log = logging.getLogger("ultron")
 # Consecutive item failures, with no success yet in this run, that mean "the job is broken"
@@ -60,6 +61,19 @@ OUTBOX_LIMIT = 200  # queued job events kept while the backbone is unreachable (
 # backbone keeps failing can't hold the queue, or the card reports waiting on it, forever.
 EVENT_ATTEMPTS = 5
 ERROR_CHARS = 200  # of a failed item's error in a progress summary (the event data has all of it)
+# How a run ended (its job status), as the stage-lights panel words it.
+RUN_RESULTS = {
+    "finished": "finished",
+    "done": "finished",
+    "failing": "needs David",
+    "needs_david": "needs David",
+    "retry_wait": "failed, will retry",
+    "stopped": "stopped",
+    "cancelled": "cancelled",
+    "released": "card moved away",
+    "running": "paused (runner shutdown)",
+}
+FAILED_RUNS = ("failing", "needs_david", "retry_wait")  # an item in flight then failed its stage
 
 
 @dataclass
@@ -197,6 +211,7 @@ class Runner:
         self.stop = threading.Event()
         self.poll_now = threading.Event()
         self._job_thread: threading.Thread | None = None
+        self._stages: StageTracker | None = None  # the running job's stage lights
         self._verified = False
         self.outbox = Outbox()
         self._backbone_down = False  # the last flush hit a dead backbone: wait for a good poll
@@ -401,12 +416,14 @@ class Runner:
 
     # ---- one job --------------------------------------------------------------
     def _execute_safely(self, card: dict[str, Any], fresh: bool) -> None:
+        self._stages = None
         try:
             self.controls.current = card.get("id")
             self.execute(card, fresh=fresh)
         except Exception:  # noqa: BLE001 (a runner bug must never kill the poll loop)
             log.exception("job %s crashed the executor", card.get("id"))
         finally:
+            self._finish_stages(card.get("id"))
             self.controls.finished(card.get("id"))
             self.controls.current = None
             self.board.set_current(None)
@@ -556,9 +573,12 @@ class Runner:
         if not items:
             raise JobError("the job found nothing to process in its inputs")
         results = self.store.item_results(tid)
+        checkpointed = {k: r for k, r in results.items() if kind.settled(r)}
+        seeded_n = 0
         for key, seeded in kind.seed(spec, items, ctx).items():
             if not (key in results and kind.settled(results[key])):
                 results[key] = seeded  # known done from outside the checkpoint: no model call
+                seeded_n += 1
         done = sum(1 for it in items if it.key in results and kind.settled(results[it.key]))
         self.store.update_job(tid, total=len(items), done=done)
         log.info(
@@ -586,6 +606,23 @@ class Runner:
                 "resumed_from": done or None,
             }
         )
+        tracker = self._stages = StageTracker(
+            task_id=tid,
+            title=title,
+            kind=spec.kind,
+            started_at=job["started_at"],
+            total=len(items),
+            done=done,
+            publish=self.board.set_stages,
+            persist=self._persist_stages,
+        )
+        keys = {it.key for it in items}
+        tracker.seed(
+            {k: r for k, r in checkpointed.items() if k in keys},
+            {it.key: _item_name(it, ctx) for it in items if it.key in checkpointed},
+        )
+        tracker.seed_skipped(seeded_n)
+        ctx.on_stage = lambda stage: tracker.enter(stage, ctx.timing.seconds)
         clock = _ActiveClock(self.board)
         active = job["active_seconds"]
         last_progress = 0.0
@@ -611,6 +648,8 @@ class Runner:
                 self.board.update_current(current_item=item.label)
                 self.store.update_job(tid, current_item=item.label)
                 ctx.timing = ItemTiming()
+                name = _item_name(item, ctx)
+                tracker.begin_item(name)
                 item_started, slept_before = time.perf_counter(), self.board.sleep_seconds_total
                 try:
                     result = kind.run_item(item, spec, ctx)
@@ -633,7 +672,8 @@ class Runner:
                     tid, item.key, result, done=done, current_item=item.label, timing=timing
                 )
                 active = self.store.add_active(tid, clock.lap())
-                name, post = _item_name(item, ctx), time.perf_counter() - post_started
+                post = time.perf_counter() - post_started
+                tracker.end_item(name, result, done=done)
                 self.board.update_current(
                     done=done,
                     elapsed_s=round(active),
@@ -685,6 +725,27 @@ class Runner:
             )
         finally:
             self.store.add_active(tid, clock.lap())
+
+    def _finish_stages(self, tid: str | None) -> None:
+        """Keep the run's final stage lights (persisted) once it ends, however it ended."""
+        tracker, self._stages = self._stages, None
+        if tracker is None:
+            return
+        try:
+            job = (self.store.job(tid) or {}) if tid else {}
+            status = job.get("status")
+            error = job.get("error") or "job failed" if status in FAILED_RUNS else None
+            tracker.finish(RUN_RESULTS.get(str(status), str(status or "ended")), now_iso(), error)
+        except Exception:  # noqa: BLE001 (display state must never break the runner)
+            log.exception("stage status of %s not saved", tid)
+        finally:
+            self.board.set_stages(None)
+
+    def _persist_stages(self, raw: dict[str, Any]) -> None:
+        try:
+            self.store.set_status(STAGES_KEY, raw)
+        except Exception:  # noqa: BLE001 (display state must never fail a job)
+            log.exception("stage status not saved")
 
     def _progress(
         self,

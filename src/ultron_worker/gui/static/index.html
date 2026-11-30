@@ -27,6 +27,15 @@
   <p class="detail" id="runner-detail">Waiting for the runner…</p>
   <p class="detail err" id="control-msg" hidden></p>
 
+  <section class="panel pipeline" id="pipeline">
+    <div class="eyebrow"><i></i>PIPELINE <span id="pipe-when" class="count"></span></div>
+    <div id="pipe-empty" class="empty">No ingest job has run yet.</div>
+    <div id="pipe-body" hidden>
+      <div class="pipe-head"><b id="pipe-kind">—</b> <span id="pipe-title"></span> <span id="pipe-progress" class="mono"></span></div>
+      <ul id="pipe-lights" class="stage-lights"></ul>
+    </div>
+  </section>
+
   <section class="panel current" id="current">
     <div class="eyebrow"><i></i>CURRENT JOB</div>
     <div id="current-empty" class="empty">Idle — no card routed to Ultron is running.</div>

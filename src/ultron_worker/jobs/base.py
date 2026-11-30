@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -157,6 +157,7 @@ class JobContext:
     media_roots: MediaRoots | None = None
     timing: ItemTiming = field(default_factory=ItemTiming)  # the runner resets it per item
     backbone: Any = None  # the runner's scoped client, for kinds that publish (catalog_publish)
+    on_stage: Callable[[str], None] | None = None  # the runner's stage-lights feed
 
     def phase(self, name: str) -> contextlib.AbstractContextManager[None]:
         """Time a block of the current item under ``name`` (see the runner's per-item line)."""
@@ -165,6 +166,11 @@ class JobContext:
     def count(self, name: str, n: int = 0) -> None:
         """Add ``n`` to the current item's ``name`` count (shown in its timing line even at 0)."""
         self.timing.counts[name] = self.timing.counts.get(name, 0) + n
+
+    def enter_stage(self, name: str) -> None:
+        """A multi-stage kind tells the GUI's stage lights which stage the item is on now."""
+        if self.on_stage is not None:
+            self.on_stage(name)
 
     def __post_init__(self) -> None:
         if self.media_roots is None:
