@@ -371,3 +371,26 @@ def test_a_vision_tag_index_kept_under_index_is_used(env) -> None:
         "keynote.mp4",
     }
     assert not (env.folder / "tags.jsonl").exists()
+
+
+def test_stage_lights_name_a_failing_embedding(env) -> None:
+    env.ollama.fail_embed = True
+    env.run(status="in_progress")
+    st = env.runner.board.snapshot()["stages"]
+    assert st["job"]["kind_label"] == "Fused prep" and not st["running"]
+    by = {s["stage"]: s for s in st["stages"]}
+    assert by["tags"]["state"] == "ok" and by["tags"]["done_count"] == 3
+    assert by["segments"]["state"] == "ok"  # one segmented, one short (skipped), image: n/a
+    assert by["segments"]["done_count"] + by["segments"]["skipped_count"] == 2
+    assert by["embeddings"]["state"] == "failed" and by["embeddings"]["failed_count"] == 3
+    assert by["embeddings"]["last_error_item"].startswith(ROOT)
+    assert by["transcript"]["state"] == "na"  # no transcription model configured
+
+
+def test_stage_lights_photo_only_folder_has_no_segments(env) -> None:
+    for name in ("short.mp4", "keynote.mp4"):
+        (env.folder / name).unlink()
+    env.run()
+    st = env.runner.board.snapshot()["stages"]
+    states = {s["stage"]: s["state"] for s in st["stages"]}
+    assert states == {"tags": "ok", "segments": "na", "embeddings": "ok", "transcript": "na"}

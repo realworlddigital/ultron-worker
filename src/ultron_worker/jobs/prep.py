@@ -311,6 +311,7 @@ class PrepAssets(JobKind):
         retry: list[str] = []
 
         def stage(name: str, fn: Callable[[], str]) -> bool:
+            ctx.enter_stage(name)
             try:
                 stages[name] = fn()
             except emb.Held as exc:
@@ -326,6 +327,7 @@ class PrepAssets(JobKind):
             return ok
 
         try:
+            ctx.enter_stage("tags")
             rec, tagged = self._tags(item, spec, ctx, dec, stamp)
             stages["tags"] = tagged
             res["index_record"] = rec

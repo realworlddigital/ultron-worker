@@ -21,6 +21,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import stages as stage_status
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     task_id TEXT PRIMARY KEY,
@@ -44,6 +46,9 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE TABLE IF NOT EXISTS controls (
     key TEXT PRIMARY KEY, value TEXT NOT NULL  -- the app's queue controls (JSON values)
 );
+CREATE TABLE IF NOT EXISTS status (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL  -- display state kept across runs (JSON values)
+);
 """
 
 # Columns added after the first schema: a state DB from an older runner gets them on open.
@@ -52,6 +57,7 @@ MIGRATIONS = (
     ("jobs", "report_step", "INTEGER NOT NULL DEFAULT 0"),
     ("items", "timing", "TEXT"),
 )
+STAGES_KEY = "stages"  # status row: the latest job's stage counts (lights after it ends)
 
 
 def now_iso() -> str:
@@ -227,6 +233,18 @@ class Store:
                 (key, json.dumps(value)),
             )
 
+    # ---- display state (the last job's stage lights) -------------------------------------
+    def status(self, key: str) -> Any:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM status WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_status(self, key: str, value: Any) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO status (key, value) VALUES (?,?)", (key, json.dumps(value))
+            )
+
 
 def _job(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
@@ -259,6 +277,7 @@ class StatusBoard:
         self._current: dict[str, Any] | None = None
         self._queue: list[dict[str, Any]] = []
         self._controls: dict[str, Any] = {}
+        self._stages: dict[str, Any] | None = None  # the running job's raw stage counts
         self.sleep_seconds_total = 0.0  # cumulative detected suspend time (Clock reads it)
 
     # ---- writers (runner) ---------------------------------------------------
@@ -297,6 +316,10 @@ class StatusBoard:
         with self._lock:
             self._current = dict(current) if current else None
 
+    def set_stages(self, raw: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._stages = raw
+
     def update_current(self, **fields: Any) -> None:
         with self._lock:
             if self._current is not None:
@@ -319,6 +342,7 @@ class StatusBoard:
             current = dict(self._current) if self._current else None
             queue = [dict(q) for q in self._queue]
             controls = dict(self._controls)
+            live_stages = self._stages
         runner["activity"] = (
             "paused-by-sleep" if runner.pop("paused_by_sleep") else "working" if current else "idle"
         )
@@ -360,6 +384,9 @@ class StatusBoard:
             "recent": recent,
             "attention": attention,
             "controls": controls,
+            "stages": stage_status.view(
+                live_stages or self.store.status(STAGES_KEY), live=live_stages is not None
+            ),
             "generated_at": now_iso(),
             "ts": time.time(),
         }

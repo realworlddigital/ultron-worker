@@ -77,6 +77,31 @@
     return `${last.name} · ${last.outcome} in ${Number(last.total_s).toFixed(1)}s (${p.join(", ")})`;
   };
 
+  // Stage lights: GREEN ok, RED failed, AMBER running or partial, GREY na / pending.
+  const LIGHT = { ok: "green", failed: "red", partial: "amber", running: "amber", na: "grey" };
+  const tail = (p, n = 60) => { p = String(p || ""); return p.length > n ? `…${p.slice(-n)}` : p; };
+  function renderStages(st) {
+    show($("pipe-empty"), !st); show($("pipe-body"), !!st);
+    $("pipe-when").textContent = "";
+    if (!st) return;
+    const j = st.job;
+    $("pipe-kind").textContent = j.kind_label;
+    $("pipe-title").textContent = `· ${j.title}`;
+    $("pipe-progress").textContent = `${j.done}/${j.total}`;
+    $("pipe-when").textContent = st.running ? "running now"
+      : `last job · ${st.result || "ended"}${st.finished_at ? " · " + when(st.finished_at) : ""}`;
+    $("pipe-lights").innerHTML = st.stages.map((s) => {
+      const word = s.state === "na" ? (s.live && st.running ? "pending" : "n/a") : s.state;
+      const n = s.done_count + s.skipped_count + s.failed_count;
+      const counts = s.live || n ? `${s.done_count} done · ${s.skipped_count} skipped · ${s.failed_count} failed` : "not part of this job";
+      const why = (s.state === "failed" || s.state === "partial") && s.last_error_item
+        ? `<span class="why" title="${esc(s.last_error_item)}: ${esc(s.last_error)}">${esc(tail(s.last_error_item))}</span>` : "";
+      return `<li data-stage="${esc(s.stage)}" data-state="${esc(s.state)}" data-light="${LIGHT[s.state] || "grey"}">
+        <span class="lamp"><i></i>${esc(s.stage)}<em>${esc(word)}</em></span>
+        <span class="counts">${esc(counts)}</span>${why}</li>`;
+    }).join("");
+  }
+
   let lastOk = 0;
   let energy = 0.2; // graph animation intensity: higher while working
 
@@ -116,6 +141,7 @@
       $("cur-pending").textContent = pend ? `${pend.replace("external:", "card moved to ")} pending · lands after this item` : "";
       $("act-stop").disabled = $("act-cancel").disabled = !!(ctl.pending || {})[c.task_id];
     }
+    renderStages(s.stages);
     $("act-pause").textContent = ctl.queue_paused ? "Resume queue" : "Pause queue";
     show($("queue-paused"), !!ctl.queue_paused);
 
