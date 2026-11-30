@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from ultron_worker import embedding as emb
+from ultron_worker.jobs import prep, vision
 from ultron_worker.jobs.publish import asset_id
 from ultron_worker.jobs.vision import VisionTag
 from ultron_worker.ollama import OllamaError
@@ -288,6 +289,32 @@ def test_a_cancel_keeps_the_tags_written_so_far(env) -> None:
     assert fired and set(_index(env.folder)) == {"bench.png"}
     assert _index(env.folder)["bench.png"]["caption"] == CAPTION
     assert not list((env.runner.cfg.state_dir / "jobs" / "t1").glob("frames/*"))  # no prefetch left
+
+
+def test_a_stop_kills_the_next_videos_prefetch_copy(env, monkeypatch) -> None:
+    trickle = (
+        "import sys, time\n"
+        "open(sys.argv[2], 'wb')\n"
+        "while True:\n"
+        "    print(0, flush=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    monkeypatch.setattr(vision, "COPY_SCRIPT", trickle)  # a copy that never ends but moves
+    monkeypatch.setattr(prep, "PREFETCH_ORPHAN_SECONDS", 0.5)
+    fired: list[int] = []
+
+    def hook(i: int, call: dict) -> None:
+        if not fired and call["prompt"].startswith("These images are frames"):
+            fired.append(i)  # bench.png is being embedded; the next video is prefetched
+            env.runner.act("stop", "t1")
+
+    env.ollama.hook = hook
+    env.run(status="in_progress")
+    assert fired and sum(env.copies.values()) == 1  # only the next video, by the prefetch
+    prefetch = [t for t in threading.enumerate() if t.name == "ultron-prep-prefetch"]
+    for t in prefetch:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in prefetch)  # the halted run's copy doesn't outlive it
 
 
 def test_the_inbox_watchers_folder_is_refused(env) -> None:

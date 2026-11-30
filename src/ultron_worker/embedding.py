@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .jobs.base import ItemFailed, ItemRetry, JobContext, atomic_write_text
+from .jobs.base import CopyFailed, ItemFailed, ItemRetry, JobContext, atomic_write_text
 from .ollama import OllamaError, OllamaModelMissing, OllamaUnavailable
 
 MODEL = "nomic-embed-text:v1.5"
@@ -249,7 +249,8 @@ def ensure(
     """Embed one record unless it is current. Returns ``{"outcome": "current"|"embedded",
     "embedding": <field for the record>, "stamp": <ledger entry>, "visual": ...}``; raises
     :class:`Held` when there is nothing to embed. ``frames`` samples the record's own media
-    (raising ``ItemFailed`` when it can't be read); ``None`` means it has no visual media."""
+    (raising ``ItemFailed`` when it can't be read, ``CopyFailed`` when it can't be copied off the
+    share, which propagates); ``None`` means it has no visual media."""
     mid = model_id(ctx)
     text, usable = text_surface(data)
     media = frames is not None and n_frames > 0
@@ -260,6 +261,8 @@ def ensure(
     if media:
         try:
             shots = frames()  # type: ignore[misc]
+        except CopyFailed:
+            raise  # the share, not the media: retry rather than embed from text alone
         except ItemFailed as exc:
             shots, unreadable = [], str(exc)
         if shots:

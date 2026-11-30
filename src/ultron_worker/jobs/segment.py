@@ -45,6 +45,7 @@ from . import register
 from .base import (
     KEY_MAX,
     SCRATCH_DIR,
+    CopyFailed,
     ItemFailed,
     ItemRetry,
     JobContext,
@@ -427,6 +428,8 @@ def segment_parent(
                 seg.update(verdict="rejected", reason="no frames could be extracted")
             else:
                 seg.update(_judge(spec, ctx, model, seg, frames))
+        except CopyFailed:
+            raise  # no source for any segment: the whole asset is retried
         except ItemRetry as exc:
             retry.append(f"{seg['start']:.1f}-{seg['end']:.1f}s: {exc}")
             continue

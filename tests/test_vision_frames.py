@@ -14,12 +14,13 @@ from pathlib import Path
 import pytest
 
 from ultron_worker.jobs import vision
-from ultron_worker.jobs.base import SCRATCH_DIR, JobContext, JobStopped
+from ultron_worker.jobs.base import SCRATCH_DIR, CopyFailed, JobContext, JobStopped
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell stubs")
 
 FFPROBE = """#!/bin/sh
 for a; do last=$a; done
+[ -n "$STUB_PROBE_FAIL" ] && { echo "moov atom not found" >&2; exit 1; }
 state=probe; [ -f "$last" ] || state=probe-missing
 echo "$state $last" >> "$STUB_LOG"
 echo 10.0
@@ -51,6 +52,7 @@ def stubs(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
     monkeypatch.setenv("STUB_LOG", str(log))
     monkeypatch.setenv("STUB_HANG", "")
+    monkeypatch.setenv("STUB_PROBE_FAIL", "")
     monkeypatch.setattr(vision, "FRAME_TIMEOUT", 0.5)
     return log
 
@@ -127,10 +129,11 @@ def test_every_frame_timing_out_still_fails_the_item(make, tmp_path, stubs, monk
     assert " skipped in " in line and "frame_timeouts 4" in line
 
 
-def test_stalled_scratch_copy_is_bounded_and_fails_the_item(
+def test_stalled_scratch_copy_is_bounded_and_fails_as_a_copy_failure(
     make, tmp_path, stubs, monkeypatch, caplog
 ) -> None:
     monkeypatch.setattr(vision, "COPY_SCRIPT", "import time; time.sleep(5)")  # share read hangs
+    monkeypatch.setattr(vision, "COPY_STALL_SECONDS", 0.5)
     video = _share_video(tmp_path)
     runner, bb, ollama = make()
     bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
@@ -139,10 +142,131 @@ def test_stalled_scratch_copy_is_bounded_and_fails_the_item(
         runner.tick()
     assert time.monotonic() - started < 4  # the job thread is not held by the stalled read
     result = runner.store.item_results("t1")[str(video.resolve())]
-    assert "copy to scratch timed out" in result["skipped"]
+    assert result["failed"].startswith("copy to scratch stalled: no data from the share")
+    assert "skipped" not in result and "unreadable" not in result["failed"]
+    assert runner.store.job("t1")["status"] == "retry_wait"  # retried, not settled
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any(str(video) in w and "copy to scratch" in w for w in warnings)
+    assert any(str(video) in w and "copy to scratch stalled" in w for w in warnings)
     assert not stubs.read_text() and not ollama.calls  # never probed or seeked
+
+
+def _slow_copy(monkeypatch, delay: float) -> None:
+    """The real copy script, sleeping ``delay`` after every 512-byte chunk."""
+    script = "import time\n" + vision.COPY_SCRIPT.replace(
+        "print(n, flush=True)\n", f"print(n, flush=True)\n        time.sleep({delay})\n"
+    )
+    monkeypatch.setattr(vision, "COPY_SCRIPT", script)
+    monkeypatch.setattr(vision, "COPY_CHUNK", 512)
+
+
+def test_slow_copy_that_keeps_moving_completes(make, tmp_path, stubs, monkeypatch) -> None:
+    # 8 chunks 0.25 s apart: 2 s in all, four times the stall window, at ~2 kB/s
+    _slow_copy(monkeypatch, 0.25)
+    monkeypatch.setattr(vision, "COPY_STALL_SECONDS", 0.5)
+    monkeypatch.setattr(vision, "COPY_FLOOR_BYTES_PER_S", 100)
+    video = _share_video(tmp_path)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    started = time.monotonic()
+    runner.tick()
+    assert time.monotonic() - started >= 2 * vision.COPY_STALL_SECONDS
+    assert bb.tasks["t1"]["status"] == "done"
+    result = runner.store.item_results("t1")[str(video.resolve())]
+    assert result["frames"] == 4 and result["caption"]
+    assert len(ollama.calls[0]["images"]) == 4
+
+
+def test_time_asleep_counts_against_neither_copy_limit(tmp_path, stubs, monkeypatch) -> None:
+    _slow_copy(monkeypatch, 0.1)
+    monkeypatch.setattr(vision, "COPY_STALL_SECONDS", 0.5)
+    monkeypatch.setattr(vision, "COPY_FLOOR_BYTES_PER_S", 4096)  # cap: 0.5 s + 1 s
+    monkeypatch.setattr(vision, "COPY_ASLEEP_SECONDS", 2)
+    real = time.monotonic
+    calls = {"n": 0}
+
+    def clock() -> float:  # the laptop sleeps for 1000 s after the copy's second poll
+        calls["n"] += 1
+        return real() + (1000 if calls["n"] > 3 else 0)
+
+    monkeypatch.setattr(vision.time, "monotonic", clock)
+    video = _share_video(tmp_path)
+    ctx = JobContext(task_id="t1", ollama=None, allowed_roots=(tmp_path,), work_dir=tmp_path)
+    vision.VisionTag()._copy(video, tmp_path / "copy.mp4", ctx)
+    assert (tmp_path / "copy.mp4").read_bytes() == video.read_bytes()
+
+
+def test_copy_deadline_scales_with_size_at_the_floor(tmp_path, stubs, monkeypatch) -> None:
+    _slow_copy(monkeypatch, 0.2)  # moving, so never a stall, but far below the floor
+    monkeypatch.setattr(vision, "COPY_STALL_SECONDS", 0.5)
+    monkeypatch.setattr(vision, "COPY_FLOOR_BYTES_PER_S", 4096)  # cap: 0.5 s + 1 s
+    video = _share_video(tmp_path)
+    ctx = JobContext(task_id="t1", ollama=None, allowed_roots=(tmp_path,), work_dir=tmp_path)
+    started = time.monotonic()
+    with pytest.raises(CopyFailed, match=r"^copy to scratch timed out after 2s .* copied\)$"):
+        vision.VisionTag()._copy(video, tmp_path / "copy.mp4", ctx)
+    assert 1.4 <= time.monotonic() - started < 3
+
+
+def test_failed_or_short_copy_is_a_copy_failure(tmp_path, stubs, monkeypatch) -> None:
+    video = _share_video(tmp_path)
+    ctx = JobContext(task_id="t1", ollama=None, allowed_roots=(tmp_path,), work_dir=tmp_path)
+    local = tmp_path / "copy.mp4"
+    monkeypatch.setattr(vision, "COPY_SCRIPT", "import sys; sys.exit('share went away')")
+    with pytest.raises(CopyFailed, match="^copy to scratch failed: share went away"):
+        vision.VisionTag()._copy(video, local, ctx)
+    short = "import sys; open(sys.argv[2], 'wb').write(b'x' * 100); print(100)"
+    monkeypatch.setattr(vision, "COPY_SCRIPT", short)
+    with pytest.raises(CopyFailed, match=r"^copy to scratch incomplete: 100 B landed"):
+        vision.VisionTag()._copy(video, local, ctx)
+    with pytest.raises(CopyFailed, match="^copy to scratch failed: can't stat the source"):
+        vision.VisionTag()._copy(tmp_path / "gone.mp4", local, ctx)
+
+
+def test_corrupt_video_that_copies_is_unreadable_not_a_copy_failure(
+    make, tmp_path, stubs, monkeypatch
+) -> None:
+    monkeypatch.setenv("STUB_PROBE_FAIL", "1")
+    video = _share_video(tmp_path)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    runner.tick()
+    result = runner.store.item_results("t1")[str(video.resolve())]
+    assert result["skipped"].startswith("unreadable video:") and "copy" not in result["skipped"]
+    assert bb.tasks["t1"]["status"] == "done" and not ollama.calls
+
+
+def test_copy_failures_resume_from_the_checkpoint(make, tmp_path, stubs, monkeypatch) -> None:
+    video = _share_video(tmp_path)
+    for name in ("C9002.MP4", "C9003.MP4"):
+        (video.parent / name).write_bytes(b"\0" * 4096)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    real = vision.COPY_SCRIPT
+    calls = {"n": 0}
+    original = vision.VisionTag._copy
+
+    def share_drops_after_first(self, path, local, ctx):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            monkeypatch.setattr(vision, "COPY_SCRIPT", "import sys; sys.exit('share went away')")
+        try:
+            original(self, path, local, ctx)
+        finally:
+            monkeypatch.setattr(vision, "COPY_SCRIPT", real)
+
+    monkeypatch.setattr(vision.VisionTag, "_copy", share_drops_after_first)
+    runner.tick()
+    first = runner.store.item_results("t1")
+    assert sum("caption" in r for r in first.values()) == 1
+    assert (
+        sum(r.get("failed", "").startswith("copy to scratch failed") for r in first.values()) == 2
+    )
+    assert runner.store.job("t1")["status"] == "retry_wait"
+    monkeypatch.setattr(vision.VisionTag, "_copy", original)
+    runner.tick()
+    assert bb.tasks["t1"]["status"] == "done"
+    assert all("caption" in r for r in runner.store.item_results("t1").values())
+    assert len(ollama.calls) == 3  # the item done before the drop was not tagged again
 
 
 def test_runner_stop_kills_a_stalled_scratch_copy(tmp_path, stubs, monkeypatch) -> None:
@@ -151,7 +275,7 @@ def test_runner_stop_kills_a_stalled_scratch_copy(tmp_path, stubs, monkeypatch) 
         f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
     )
     monkeypatch.setattr(vision, "COPY_SCRIPT", script)
-    monkeypatch.setattr(vision, "COPY_MIN_BYTES_PER_S", 1)  # deadline far beyond the stop
+    monkeypatch.setattr(vision, "COPY_STALL_SECONDS", 60)  # stall window far beyond the stop
     video = _share_video(tmp_path)
     ctx = JobContext(task_id="t1", ollama=None, allowed_roots=(tmp_path,), work_dir=tmp_path)
     timer = threading.Timer(1.0, ctx.stop.set)

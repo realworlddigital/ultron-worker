@@ -84,8 +84,12 @@ frame scratch dirs a hard kill left under `state_dir\jobs\<task>\frames`.
    (stat 0.0s, frames 12.0s, model 70.1s x2, other 0.1s, post 0.3s)` (`x2`: a repair re-ask;
    `incl. ~Ns asleep` when the laptop slept mid-item); the phases are also kept in the item's
    checkpoint row (`items.timing`). Enumeration is logged once per job. A video is copied once
-   into the item's scratch dir (in a child process with a deadline of 90 s + size at 5 MB/s,
-   so a stalled share read fails the item instead of holding the queue) and every
+   into the item's scratch dir (in a child process that reports each chunk it lands: it runs
+   as long as bytes keep arriving, and is killed only when none arrive for 300 s or the whole
+   copy runs under 250 kB/s, time asleep excluded, so a stalled share read fails the item
+   instead of holding the queue; that failure reads `copy to scratch stalled|timed out|failed|
+   incomplete: ...`, is checkpointed as `failed` and retried from the checkpoint on the next
+   attempt, while `unreadable video` is kept for a copy that landed but won't probe) and every
    ffprobe/ffmpeg seek reads that local copy (per-frame seeks over the NAS share hung); a frame call slower than 90 s is killed and logged as a
    WARNING naming the file and frame index, and video lines end with `frame_timeouts N` (also
    in the record and checkpoint as `frame_timeouts`, and in progress events'

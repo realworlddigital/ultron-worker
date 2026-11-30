@@ -321,3 +321,19 @@ def test_late_transcript_reembeds_once(env) -> None:
     _, report = env.run("embed_assets", "replay", orgs=ORGS)
     assert report["totals"]["current"] == 3
     assert len(env.ollama.calls) == calls
+
+
+def test_copy_failure_is_retried_not_embedded_from_text_alone(tmp_path) -> None:
+    from ultron_worker.jobs.base import CopyFailed, JobContext
+
+    from .conftest import FakeOllama
+
+    ctx = JobContext(task_id="t1", ollama=FakeOllama(), allowed_roots=(tmp_path,),
+                     work_dir=tmp_path)  # fmt: skip
+    data = {"kind": "video", "tags": {"structured": {"caption": "Camps day one"}, "flat": ["camp"]}}
+
+    def frames():
+        raise CopyFailed("copy to scratch stalled: no data from the share for 120s")
+
+    with pytest.raises(CopyFailed):
+        emb.ensure(ctx, "mas_1", data, frames)

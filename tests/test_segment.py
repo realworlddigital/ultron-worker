@@ -471,3 +471,29 @@ def test_saved_progress_is_dropped_when_model_prompt_or_window_change(tmp_path) 
     for changed in (spec("llava:13b"), spec(prompt="other {start}"), spec(max_sec=35)):
         settings = segment._settings(changed, segment._window(changed))
         assert segment._load_state(path, stamp, settings)["segments"] is None
+
+
+def test_copy_failure_fails_the_asset_and_the_retry_creates_its_clips(
+    run, monkeypatch, caplog
+) -> None:
+    from ultron_worker.jobs.base import CopyFailed
+    from ultron_worker.jobs.vision import VisionTag
+
+    real = VisionTag._copy
+    copies: list[str] = []
+
+    def stalled(self, path, local, ctx):
+        copies.append(str(path))
+        raise CopyFailed("copy to scratch stalled: no data from the share for 120s")
+
+    monkeypatch.setattr(VisionTag, "_copy", stalled)
+    bb, _, _, ollama = run(status="in_progress", orgs=ORGS)
+    assert copies and not _clips(bb) and not _judged(ollama)
+    assert len(copies) == len(set(copies))  # one copy attempt per asset, not one per segment
+    [retry] = [r.getMessage() for r in caplog.records if "will retry" in r.getMessage()]
+    assert "2 item(s) failed" in retry and "copy to scratch stalled" in retry
+    assert "unreadable" not in retry
+    monkeypatch.setattr(VisionTag, "_copy", real)
+    bb, _, report, _ = run(add=False, orgs=ORGS)
+    assert _clips(bb) and report["totals"]["failed"] == 0
+    assert report["totals"]["created"] == len(_clips(bb))

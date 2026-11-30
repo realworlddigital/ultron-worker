@@ -45,6 +45,12 @@ class ItemRetry(ItemFailed):
     then the runner's retry/resume re-runs just these items on a later attempt."""
 
 
+class CopyFailed(ItemRetry):
+    """The source couldn't be copied off the share into scratch (stalled, cut short, share
+    gone). Says nothing about the file itself - that is "unreadable", reserved for a copy that
+    landed but won't probe/decode - so it is retried from the checkpoint like an ItemRetry."""
+
+
 @dataclass(frozen=True)
 class JobSpec:
     kind: str
