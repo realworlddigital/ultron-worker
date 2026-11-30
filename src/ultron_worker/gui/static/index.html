@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="ultron-control" content="{{CONTROL_TOKEN}}">
 <title>ULTRON · local runner</title>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -24,6 +25,7 @@
     </div>
   </header>
   <p class="detail" id="runner-detail">Waiting for the runner…</p>
+  <p class="detail err" id="control-msg" hidden></p>
 
   <section class="panel current" id="current">
     <div class="eyebrow"><i></i>CURRENT JOB</div>
@@ -44,13 +46,21 @@
         <div><label>Attempt</label><span id="cur-attempt">1</span></div>
       </div>
       <div class="now"><label>Processing now</label><span id="cur-item" class="mono">—</span></div>
+      <div class="phases"><label>Last item · per-phase timing</label><span id="cur-phases" class="mono">—</span></div>
+      <div class="actions" data-controls>
+        <button type="button" id="act-stop" title="Halt after the current item; keep the checkpoint; resume later">Stop run</button>
+        <button type="button" id="act-cancel" class="danger" title="Halt after the current item and cancel the card">Cancel card</button>
+        <span id="cur-pending" class="pending"></span>
+      </div>
       <div class="out"><label>Output target</label><span id="cur-output" class="mono">—</span></div>
     </div>
   </section>
 
   <div class="grid">
     <section class="panel">
-      <div class="eyebrow"><i></i>QUEUE · WAITING FOR ULTRON <span class="count" id="queue-count">0</span></div>
+      <div class="eyebrow"><i></i>QUEUE · CLAIM ORDER <span class="count" id="queue-count">0</span>
+        <button type="button" id="act-pause" class="small" data-controls>Pause queue</button></div>
+      <div id="queue-paused" class="banner" hidden>Queue paused: Ultron finishes the current item and claims nothing until resumed.</div>
       <ol id="queue" class="list"></ol>
       <div id="queue-empty" class="empty">Nothing waiting.</div>
     </section>
@@ -68,7 +78,7 @@
   </section>
 
   <footer class="foot">
-    <span>Display only · localhost · closing this tab never touches a job</span>
+    <span>localhost only · controls land at item boundaries · closing this tab never touches a job</span>
     <span id="foot-poll" class="mono"></span>
   </footer>
 </main>

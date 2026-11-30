@@ -108,8 +108,43 @@ def test_controls_need_token_and_loopback_host(shell) -> None:
     resp, _ = req(port, "POST", "/__ultron/api/restart", token=srv.token, body={"x": 1})
     assert resp.status == 200 and ctl.calls == [("restart", {"x": 1})]
     assert req(port, "POST", "/__ultron/api/boom", token=srv.token, body={})[0].status == 400
-    # nothing is ever POSTed through to the runner GUI
+    # the only POST through to the runner GUI is its own control endpoint
     assert req(port, "POST", "/api/state", token=srv.token, body={})[0].status == 405
+
+
+def test_proxies_runner_controls_with_the_runner_token(make, library, tmp_path) -> None:
+    runner, bb, _ = make()
+    for tid in ("t1", "t2"):
+        bb.add(tid, inputs=[str(library)], output=str(tmp_path / f"{tid}.jsonl"))
+    runner.stop.set()
+    runner.tick()
+    gui = StatusGui(runner.board, host="127.0.0.1", port=0, control=runner.act).start()
+    srv = ShellServer(FakeController(), gui.server.server_address[:2]).start()
+    port = srv.server.server_address[1]
+    try:
+        resp, page = req(port, "GET", "/")
+        assert gui.token.encode() in page
+
+        def control(token, host=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {"Host": host or f"127.0.0.1:{port}", "Content-Type": "application/json"}
+            headers["X-Ultron-Control"] = token
+            conn.request(
+                "POST", "/api/control", body=b'{"action":"next","task_id":"t2"}', headers=headers
+            )
+            resp = conn.getresponse()
+            out = resp.read()
+            conn.close()
+            return resp.status, out
+
+        assert control("nope")[0] == 403
+        assert control(srv.token)[0] == 403  # the shell token isn't the runner's
+        assert control(gui.token, host="evil.example")[0] == 403
+        status, out = control(gui.token)
+        assert status == 200 and json.loads(out)["queue"] == ["t2", "t1"]
+    finally:
+        srv.close()
+        gui.close()
 
 
 def test_proxy_when_runner_gui_is_down(make) -> None:

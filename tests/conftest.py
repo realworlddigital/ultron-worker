@@ -46,6 +46,8 @@ class FakeBackbone(Backbone):
         self.media: dict[str, dict[str, Any]] = {}  # "<kind>:<id>" -> last body
         self.media_calls: list[tuple[str, str]] = []
         self.paused: set[str] = set()
+        # apollo-backbone's transition_actors for the runner key: claim and close only
+        self.runner_moves: set[tuple[str, str]] | None = None
         self.syncs: dict[str, dict[str, Any]] = {}
         self.assets: dict[str, dict[str, Any]] = {}  # mas_ id -> record doc (data + version)
         self.assets_down = False  # only the media-asset routes are unreachable
@@ -115,6 +117,8 @@ class FakeBackbone(Backbone):
                 to = (body or {})["to"]
                 if to not in LOCAL_JOB_TRANSITIONS.get(task["status"], []):
                     raise BackboneError(422, f"{task['status']} -> {to} not allowed")
+                if self.runner_moves is not None and (task["status"], to) not in self.runner_moves:
+                    raise BackboneError(403, f"{task['status']} -> {to} is not the runner's move")
                 task["status"] = to
                 self.transitions.append((task["id"], to))
                 return task

@@ -6,7 +6,8 @@ The runner GUI sends ``frame-ancestors 'none'`` / ``X-Frame-Options: DENY``; the
 only that, to ``'self'`` (this origin), and only on its own responses. A browser tab on
 127.0.0.1:8765 still can't be framed by anyone. Controls are POSTs that need the per-launch
 token embedded in the control page, which other origins can't read; every request must carry
-a loopback ``Host`` header (no DNS rebinding).
+a loopback ``Host`` header (no DNS rebinding). The one proxied POST is the runner GUI's own
+``/api/control`` (queue / run controls), which the runner checks against its own token.
 """
 
 from __future__ import annotations
@@ -156,7 +157,31 @@ def make_handler(
             headers = [(k, v) for k, v in headers if k.lower() != "content-type"]
             self._send(resp.status, body, ctype, headers)
 
+        def _proxy_control(self) -> None:
+            length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            body = self.rfile.read(length)
+            fwd = {"Host": f"{gui[0]}:{gui[1]}", "Content-Type": "application/json"}
+            fwd["X-Ultron-Control"] = self.headers.get("X-Ultron-Control", "")
+            conn = http.client.HTTPConnection(gui[0], gui[1], timeout=15)
+            try:
+                conn.request("POST", "/api/control", body=body, headers=fwd)
+                resp = conn.getresponse()
+                out = resp.read()
+            except OSError:
+                self._json(502, {"ok": False, "error": "the runner isn't up"})
+                return
+            finally:
+                conn.close()
+            ctype = resp.getheader("Content-Type", "text/plain")
+            self._send(resp.status, out, ctype)
+
         def do_POST(self) -> None:  # noqa: N802
+            if self._host_ok() and self.path.split("?", 1)[0] == "/api/control":
+                if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    self._send(415, b"JSON only", "text/plain")
+                    return
+                self._proxy_control()
+                return
             if not self._host_ok() or not self._token_ok():
                 self._send(403, b"forbidden", "text/plain")
                 return

@@ -200,6 +200,12 @@ class JobKind:
     ) -> Output:
         raise NotImplementedError
 
+    def abandon(
+        self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
+    ) -> None:
+        """The card was cancelled mid-run, so ``finalize`` will never run: release anything it
+        would have flushed for the items done so far (``results``). Default: nothing."""
+
     def seed(
         self, spec: JobSpec, items: list[WorkItem], ctx: JobContext
     ) -> dict[str, dict[str, Any]]:
