@@ -249,20 +249,15 @@ class CatalogPublish(JobKind):
                 _flush(ctx, index)
 
     # ---- result ------------------------------------------------------------------
+    def abandon(
+        self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
+    ) -> None:
+        _write_back(results, ctx)  # published assets keep their index hashes
+
     def finalize(
         self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
     ) -> Output:
-        for item, res in results:  # hashes from checkpoints of an earlier, interrupted attempt
-            if res.get("writeback"):
-                rec = item.payload["record"]
-                _queue(
-                    ctx,
-                    Path(item.payload["index"]),
-                    ctx.media_roots.identity(rec),
-                    res["writeback"],
-                )
-        for index in list(ctx.cache.get(PENDING_CACHE, {})):
-            _flush(ctx, Path(index))
+        _write_back(results, ctx)
         out = ctx.allowed(spec.output, what="output target")
         folders: dict[str, dict[str, int]] = {}
         hashes: set[str] = set()
@@ -784,6 +779,17 @@ def _queue(ctx: JobContext, index: Path, key: tuple[str, str], fields: dict[str,
 
 def _pending_count(ctx: JobContext, index: Path) -> int:
     return len(ctx.cache.get(PENDING_CACHE, {}).get(str(index), {}))
+
+
+def _write_back(results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext) -> None:
+    for item, res in results:  # hashes from checkpoints of an earlier, interrupted attempt
+        if res.get("writeback"):
+            rec = item.payload["record"]
+            _queue(
+                ctx, Path(item.payload["index"]), ctx.media_roots.identity(rec), res["writeback"]
+            )
+    for index in list(ctx.cache.get(PENDING_CACHE, {})):
+        _flush(ctx, Path(index))
 
 
 def _flush(ctx: JobContext, index: Path) -> None:

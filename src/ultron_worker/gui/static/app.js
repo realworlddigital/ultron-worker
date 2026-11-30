@@ -1,5 +1,7 @@
 // Ultron status GUI: polls the runner's own /api/state (localhost) and renders it.
-// Display only: this page sends nothing but GETs; closing it never affects a job.
+// Controls (stop / cancel / reorder / pause) POST to /api/control with the per-process token
+// the runner embedded in this page; they land at the next item boundary. Closing the page
+// never affects a job.
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -23,11 +25,64 @@
   const pill = (el, state, label) => { el.dataset.state = state; el.querySelector("span").textContent = label; };
   const show = (el, on) => { el.hidden = !on; };
 
+  let TOKEN = (document.querySelector('meta[name="ultron-control"]') || {}).content || "";
+  const CAN = TOKEN && !TOKEN.startsWith("{{");
+  if (!CAN) document.querySelectorAll("[data-controls]").forEach((el) => { el.hidden = true; });
+  let state = null;
+  const age = (iso) => {
+    if (!iso) return "—";
+    const s = (Date.now() - new Date(iso).getTime()) / 1000;
+    return s < 3600 ? `${Math.max(0, Math.round(s / 60))}m` : s < 86400 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 86400)}d`;
+  };
+  // A restarted runner has a new token: re-read it from the page once on a 403.
+  async function refreshToken() {
+    const html = await (await fetch("/", { cache: "no-store" })).text();
+    const m = html.match(/name="ultron-control" content="([^"]*)"/);
+    if (m && m[1]) TOKEN = m[1];
+  }
+  const send = (action, taskId) => fetch("/api/control", {
+    method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Ultron-Control": TOKEN },
+    body: JSON.stringify({ action, task_id: taskId || null }),
+  });
+  async function act(action, taskId, confirmText) {
+    if (confirmText && !window.confirm(confirmText)) return;
+    const msg = $("control-msg");
+    try {
+      let res = await send(action, taskId);
+      if (res.status === 403) {
+        await refreshToken();
+        res = await send(action, taskId);
+      }
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || out.ok === false) throw new Error(out.error || `HTTP ${res.status}`);
+      msg.hidden = true;
+    } catch (e) {
+      msg.textContent = `${action} failed: ${e.message}`; msg.hidden = false;
+    }
+  }
+  $("act-stop").addEventListener("click", () => state?.current && act("stop", state.current.task_id));
+  $("act-cancel").addEventListener("click", () => state?.current && act("cancel", state.current.task_id,
+    `Cancel "${state.current.title}"? Ultron halts after the current item and won't resume it.`));
+  $("act-pause").addEventListener("click", () => act(state?.controls?.queue_paused ? "unpause" : "pause"));
+  $("queue").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-act]");
+    if (!b) return;
+    const a = b.dataset.act, id = b.dataset.id;
+    act(a, id, a === "cancel" ? `Cancel queued card ${id}? Ultron will never claim it.` : null);
+  });
+  const phases = (last) => {
+    if (!last || !last.phases) return "—";
+    const p = Object.entries(last.phases).filter(([, v]) => v > 0.0005).map(([k, v]) => `${k} ${Number(v).toFixed(1)}s`);
+    return `${last.name} · ${last.outcome} in ${Number(last.total_s).toFixed(1)}s (${p.join(", ")})`;
+  };
+
   let lastOk = 0;
   let energy = 0.2; // graph animation intensity: higher while working
 
   function render(s) {
-    const r = s.runner, c = s.current;
+    state = s;
+    const r = s.runner, c = s.current, ctl = s.controls || {};
     $("host").textContent = `${r.host} · ${r.actor} · v${r.version}`;
     $("activity-word").textContent = r.activity.replace(/-/g, " ");
     pill($("pill-activity"), r.activity, r.activity);
@@ -56,13 +111,31 @@
       $("cur-attempt").textContent = c.resumed_from ? `${c.attempt} · resumed @${c.resumed_from}` : String(c.attempt);
       $("cur-item").textContent = c.current_item || "starting…";
       $("cur-output").textContent = c.output || "—";
+      $("cur-phases").textContent = phases(c.last_item);
+      const pend = (ctl.pending || {})[c.task_id] || (ctl.queue_paused ? "pause" : "");
+      $("cur-pending").textContent = pend ? `${pend.replace("external:", "card moved to ")} pending · lands after this item` : "";
+      $("act-stop").disabled = $("act-cancel").disabled = !!(ctl.pending || {})[c.task_id];
     }
+    $("act-pause").textContent = ctl.queue_paused ? "Resume queue" : "Pause queue";
+    show($("queue-paused"), !!ctl.queue_paused);
 
-    $("queue-count").textContent = s.queue.length;
+    const live = s.queue.filter((q) => !q.held), dispatched = live.filter((q) => q.status === "dispatched");
+    $("queue-count").textContent = live.length;
     show($("queue-empty"), !s.queue.length);
-    $("queue").innerHTML = s.queue.map((q, i) => `<li><span class="idx">${String(i + 1).padStart(2, "0")}</span>
-      <span class="t">${esc(q.title)}<span class="sub">${esc(q.task_id)} · ${esc(q.kind)} · ${esc(q.model)}${q.filed_at ? " · filed " + esc(when(q.filed_at)) : ""}</span></span>
-      <span class="tag">${q.waiting === "new" ? "waiting" : esc(q.waiting) + (q.items_done ? " @" + q.items_done : "")}</span></li>`).join("");
+    const btn = (a, id, label, title, off) =>
+      CAN ? `<button type="button" class="small${a === "cancel" ? " danger" : ""}" data-act="${a}" data-id="${esc(id)}" title="${title}"${off ? " disabled" : ""}>${label}</button>` : "";
+    $("queue").innerHTML = s.queue.map((q, i) => {
+      const d = dispatched.indexOf(q), held = q.held;
+      const tag = held ? (held.why === "stopped" ? "stopped @" + (q.items_done || 0)
+        : "cancelled" + (held.result ? " · " + held.result : " · closing…"))
+        : q.waiting === "new" ? "waiting" : q.waiting + (q.items_done ? " @" + q.items_done : "");
+      const tools = held ? (held.why === "stopped" ? btn("resume", q.task_id, "Resume", "Resume from the checkpoint") + btn("cancel", q.task_id, "✕", "Cancel this card") : "")
+        : d < 0 ? "" : btn("next", q.task_id, "⇈", "Claim next", d === 0) + btn("up", q.task_id, "↑", "Move up", d === 0)
+          + btn("down", q.task_id, "↓", "Move down", d === dispatched.length - 1) + btn("cancel", q.task_id, "✕", "Cancel this card");
+      return `<li class="${held ? "held" : ""}"><span class="idx">${held ? "··" : String(i + 1).padStart(2, "0")}</span>
+      <span class="t">${esc(q.title)}<span class="sub">${esc(q.task_id)} · ${esc(q.kind)} · ${esc(q.model)} · age ${esc(age(q.filed_at))}</span></span>
+      <span class="tag">${esc(tag)}</span><span class="tools">${tools}</span></li>`;
+    }).join("");
 
     $("attn-count").textContent = s.attention.length;
     show($("attention-empty"), !s.attention.length);

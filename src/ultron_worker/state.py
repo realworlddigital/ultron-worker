@@ -25,7 +25,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     task_id TEXT PRIMARY KEY,
     title TEXT, kind TEXT, model TEXT, output TEXT,
-    status TEXT NOT NULL,  -- running|retry_wait|finished|failing|done|needs_david
+    status TEXT NOT NULL,  -- running|retry_wait|finished|failing|done|needs_david|stopped|
+    --                        cancelled|released (the last three: halted by a control)
     attempts INTEGER NOT NULL DEFAULT 0,
     done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
     current_item TEXT,
@@ -39,6 +40,9 @@ CREATE TABLE IF NOT EXISTS items (
     task_id TEXT NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, done_at TEXT NOT NULL,
     timing TEXT,  -- {phase: seconds} of the run that produced this result
     PRIMARY KEY (task_id, key)
+);
+CREATE TABLE IF NOT EXISTS controls (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL  -- the app's queue controls (JSON values)
 );
 """
 
@@ -210,6 +214,19 @@ class Store:
                 (done, current_item, ts, task_id),
             )
 
+    # ---- app controls (queue order, queue pause, held cards) ----------------------
+    def control(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._db.execute("SELECT value FROM controls WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_control(self, key: str, value: Any) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO controls (key, value) VALUES (?,?)",
+                (key, json.dumps(value)),
+            )
+
 
 def _job(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
@@ -241,6 +258,7 @@ class StatusBoard:
         }
         self._current: dict[str, Any] | None = None
         self._queue: list[dict[str, Any]] = []
+        self._controls: dict[str, Any] = {}
         self.sleep_seconds_total = 0.0  # cumulative detected suspend time (Clock reads it)
 
     # ---- writers (runner) ---------------------------------------------------
@@ -271,6 +289,10 @@ class StatusBoard:
         with self._lock:
             self._queue = queue
 
+    def set_controls(self, controls: dict[str, Any]) -> None:
+        with self._lock:
+            self._controls = dict(controls)
+
     def set_current(self, current: dict[str, Any] | None) -> None:
         with self._lock:
             self._current = dict(current) if current else None
@@ -296,6 +318,7 @@ class StatusBoard:
             runner = dict(self._s)
             current = dict(self._current) if self._current else None
             queue = [dict(q) for q in self._queue]
+            controls = dict(self._controls)
         runner["activity"] = (
             "paused-by-sleep" if runner.pop("paused_by_sleep") else "working" if current else "idle"
         )
@@ -336,6 +359,7 @@ class StatusBoard:
             "queue": queue,
             "recent": recent,
             "attention": attention,
+            "controls": controls,
             "generated_at": now_iso(),
             "ts": time.time(),
         }

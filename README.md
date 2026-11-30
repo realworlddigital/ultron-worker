@@ -72,8 +72,9 @@ frame scratch dirs a hard kill left under `state_dir\jobs\<task>\frames`.
 ## How a job runs
 
 1. **Poll.** Every `poll_seconds` (60 by default) the runner lists its `in_progress` cards first
-   (to resume them) and then its `dispatched` cards, oldest first. It claims one with
-   `dispatched → in_progress` and posts `ultron.claimed`.
+   (to resume them) and then its `dispatched` cards, oldest first, or in the order set in the
+   app (see [App controls](#app-controls)). It claims one with `dispatched → in_progress` and
+   posts `ultron.claimed`.
 2. **Checkpoint.** Each finished item is committed to SQLite (`state_dir\state.db`, WAL,
    synchronous=FULL) in the same transaction as the job's progress. If the runner is killed,
    rebooted or the laptop sleeps, it picks up after the last committed item (`ultron.resumed`) and
@@ -186,9 +187,40 @@ and id, kind, model, percent, items done/total, elapsed time against the budget,
 processed and the output target), the queue in order, Recently Done (when it finished, how long it
 took, where the output landed) and failures needing attention. Values update live every 1.5 s.
 
-It is a view of the runner's own state and nothing more. It only answers GET requests, has no
-controls and refuses non-localhost `Host` headers. Closing the tab never affects a job. Run with
+The current-job panel also shows the last item's per-phase timing (stat / frames / model / post)
+and the queue shows each card's age, in effective claim order. The only write is
+`POST /api/control` (below): it needs a per-process token the runner embeds in the page, a JSON
+body and a loopback `Host` (and `Origin`, when sent). Everything else that isn't a GET is 405. The
+GUI refuses non-localhost `Host` headers. Closing the tab never affects a job. Run with
 `--no-gui` to turn it off.
+
+### App controls
+
+Every control lands at an **item boundary**. Items commit atomically, so the worst case is one
+item, about 2 minutes. Each one is recorded on the affected card as an `ultron.*` event and a
+note, through the runner's own backbone key.
+
+| Control | What happens |
+| --- | --- |
+| **Stop run** | Halts after the current item. The checkpoint is kept and the slot goes to the next card (`ultron.stopped`). The card is held locally, shown as *stopped* in the queue, until **Resume**, which continues it with per-item skips. |
+| **Cancel card** (running) | Halts after the current item, then tries `→ cancelled` (`ultron.cancelled`). |
+| **Cancel** (queued) | Ultron never claims the card again and tries `→ cancelled`. |
+| **⇈ / ↑ / ↓** | Moves a dispatched card to next, up or down (`ultron.reprioritized`). The order persists in `state.db`. Cards it doesn't name, including new dispatches, follow in FIFO order. With no order set, claims stay FIFO. |
+| **Pause / Resume queue** | Pausing halts the running card after its current item and claims nothing until resumed (`ultron.queue_paused`, `ultron.paused`). The halted card resumes first. |
+
+A card moved off `in_progress` on the backbone, such as a manager-view cancel or David moving it
+on the board, is seen on the next poll. Its run halts at the next boundary (`ultron.stopped`), so
+the slot frees without a restart.
+
+**Backbone limits (apollo-backbone today).** The `ultron-runner` key may only claim
+(`dispatched → in_progress`) and close (`in_progress → done | needs_david`). It can't read
+`/manager/controls`. So:
+
+- A stopped card stays `in_progress` on the backbone.
+- A refused cancel of a running card goes to `needs_david`, with an action note asking for
+  `→ cancelled`.
+- A refused cancel of a queued card leaves it `dispatched`, skipped locally, with the same action
+  note.
 
 ## Install on Ultron (David)
 
@@ -245,7 +277,7 @@ starts the runner as its child and owns it:
   refresh after every start, every 10 minutes, and when you press **Re-check**. If the check itself
   can't run (won't start, crashes before reporting, times out), the three lights are replaced by
   one **Check unavailable** light with the reason: that is one problem, not three failures.
-- **Status and log.** The existing status GUI (unchanged) in the middle, and a live tail of
+- **Status and log.** The status GUI, with its [controls](#app-controls), in the middle, and a live tail of
   `ultron.log` below it.
 - **Wake lock.** While the runner reports a current job, the app holds a Windows wake lock
   (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`; the display may still sleep)
@@ -269,7 +301,8 @@ starts the runner as its child and owns it:
   **Updated to &lt;sha&gt;**. If any step fails, the previous install keeps running untouched.
 
 The app serves its control page on a random loopback port. Its controls need a per-launch token, and
-it proxies only GETs to the read-only status GUI. `install.json` records the repo, active venv and
+it proxies GETs to the status GUI plus the GUI's own `POST /api/control`, which the runner checks
+against its own token. `install.json` records the repo, active venv and
 installed commit. `ultron-runner.cmd` always points at the active venv.
 
 **Acceptance run.** File a `vision_tag` card on a small folder. Within one poll it shows in the app

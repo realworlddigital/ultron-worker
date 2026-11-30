@@ -1,22 +1,31 @@
 """Localhost status GUI, served by the runner process itself.
 
-A view, not a control plane: GET only (anything else is 405), bound to a loopback address,
-and Host-checked so a web page elsewhere can't read it through DNS rebinding. It renders
-:meth:`StatusBoard.snapshot`, the same state behind the backbone progress events. The server
-runs on a daemon thread; if it can't start, or a browser tab comes and goes, jobs never notice.
+Bound to a loopback address and Host-checked so a web page elsewhere can't read it through
+DNS rebinding. It renders :meth:`StatusBoard.snapshot`, the same state behind the backbone
+progress events. The one write is ``POST /api/control`` (the queue / run controls, see
+:mod:`ultron_worker.controls`): it needs the per-process token embedded in the page, which
+other origins can't read, a JSON body, and a loopback ``Origin`` when one is sent. Everything
+else that isn't a GET is 405. The server runs on a daemon thread; if it can't start, or a
+browser tab comes and goes, jobs never notice.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import secrets
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
 
 from .config import is_loopback_host
+from .controls import ControlError
 from .state import StatusBoard
+
+Control = Callable[[str, "str | None"], dict[str, Any]]
+TOKEN_HEADER = "X-Ultron-Control"
 
 log = logging.getLogger("ultron.gui")
 STATIC = {
@@ -40,7 +49,9 @@ def _static(name: str) -> bytes:
     return resources.files("ultron_worker").joinpath("gui", "static", name).read_bytes()
 
 
-def make_handler(board: StatusBoard) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    board: StatusBoard, control: Control | None = None, token: str = ""
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "ultron-gui"
         sys_version = ""
@@ -72,25 +83,82 @@ def make_handler(board: StatusBoard) -> type[BaseHTTPRequestHandler]:
                 self._send(200, body, "application/json")
             elif path in STATIC:
                 name, ctype = STATIC[path]
-                self._send(200, _static(name), ctype)
+                body = _static(name)
+                if name == "index.html":
+                    body = body.replace(b"{{CONTROL_TOKEN}}", token.encode() if control else b"")
+                self._send(200, body, ctype)
             else:
                 self._send(404, b"not found", "text/plain")
 
         do_HEAD = do_GET  # noqa: N815
 
-        def _refuse(self) -> None:
-            self._send(405, b"the Ultron GUI is display-only", "text/plain")
+        def _json(self, code: int, obj: Any) -> None:
+            self._send(code, json.dumps(obj).encode(), "application/json")
 
-        do_POST = do_PUT = do_PATCH = do_DELETE = _refuse  # noqa: N815
+        def _origin_ok(self) -> bool:
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            host = origin.split("://", 1)[-1].rsplit(":", 1)[0]
+            return origin.startswith("http://") and is_loopback_host(host)
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            if self.path.split("?", 1)[0] != "/api/control" or control is None:
+                self._refuse()
+                return
+            ok = (
+                self._host_ok()
+                and self._origin_ok()
+                and bool(token)
+                and secrets.compare_digest(self.headers.get(TOKEN_HEADER, ""), token)
+            )
+            if not ok:
+                self._send(403, b"forbidden", "text/plain")
+                return
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                self._send(415, b"JSON only", "text/plain")
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 65536)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict) or not isinstance(body.get("action"), str):
+                    raise ValueError("body must be a JSON object with an action")
+                tid = body.get("task_id")
+                result = control(body["action"], tid if isinstance(tid, str) else None)
+            except ControlError as exc:
+                self._json(409, {"ok": False, "error": str(exc)})
+                return
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001 (report, don't kill the server thread)
+                log.exception("control %s failed", body)
+                self._json(500, {"ok": False, "error": str(exc)})
+                return
+            log.info("gui control: %s %s -> %s", body["action"], tid or "", result)
+            self._json(200, result)
+
+        def _refuse(self) -> None:
+            self._send(405, b"the only write is POST /api/control", "text/plain")
+
+        do_PUT = do_PATCH = do_DELETE = _refuse  # noqa: N815
 
     return Handler
 
 
 class StatusGui:
-    def __init__(self, board: StatusBoard, *, host: str = "127.0.0.1", port: int = 8765) -> None:
+    def __init__(
+        self,
+        board: StatusBoard,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        control: Control | None = None,
+    ) -> None:
         if not is_loopback_host(host):
             raise ValueError("the status GUI binds to localhost only")
-        self.server = ThreadingHTTPServer((host, port), make_handler(board))
+        self.token = secrets.token_urlsafe(24)
+        self.server = ThreadingHTTPServer((host, port), make_handler(board, control, self.token))
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, name="gui", daemon=True)
 
@@ -108,10 +176,12 @@ class StatusGui:
         self.server.server_close()
 
 
-def start_gui(board: StatusBoard, host: str, port: int) -> StatusGui | None:
+def start_gui(
+    board: StatusBoard, host: str, port: int, control: Control | None = None
+) -> StatusGui | None:
     """Start the GUI, or log why not; the runner works the same either way."""
     try:
-        gui = StatusGui(board, host=host, port=port).start()
+        gui = StatusGui(board, host=host, port=port, control=control).start()
     except (OSError, ValueError) as exc:
         log.warning("status GUI not started (%s); runner continues headless", exc)
         return None
