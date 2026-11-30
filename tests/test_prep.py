@@ -394,3 +394,18 @@ def test_stage_lights_photo_only_folder_has_no_segments(env) -> None:
     st = env.runner.board.snapshot()["stages"]
     states = {s["stage"]: s["state"] for s in st["stages"]}
     assert states == {"tags": "ok", "segments": "na", "embeddings": "ok", "transcript": "na"}
+
+
+def test_stage_lights_show_clips_the_catalog_refused(env, monkeypatch) -> None:
+    from ultron_worker.backbone import BackboneError
+
+    def refuse(body):
+        raise BackboneError(422, "clip range overlaps an existing clip")
+
+    monkeypatch.setattr(env.bb, "put_media_clip", refuse)
+    env.run()
+    by = {s["stage"]: s for s in env.runner.board.snapshot()["stages"]["stages"]}
+    seg = by["segments"]
+    assert seg["state"] == "failed" and seg["failed_count"] == 1
+    assert seg["last_error_item"].endswith("keynote.mp4") and "refused" in seg["last_error"]
+    assert by["tags"]["state"] == "ok"

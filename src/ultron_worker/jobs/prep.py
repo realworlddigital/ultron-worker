@@ -466,6 +466,8 @@ class PrepAssets(JobKind):
         got = segment_parent({}, aid, pdata, stamp, float(duration), seg_spec, ctx, win,
                              dec.local, dec.scratch / "segments", own)  # fmt: skip
         clips.extend(c for c in got.get("clips", []) if c.get("clip_id"))
+        if refused := [c for c in got.get("clips", []) if c.get("error")]:
+            ctx.flag_stage("segments", f"{len(refused)} clip(s) refused: {refused[0]['error']}")
         return "segmented"
 
     # ---- optional stage: transcript --------------------------------------------------------

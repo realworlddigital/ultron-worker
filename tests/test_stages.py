@@ -179,3 +179,10 @@ def test_a_missing_model_turns_the_stage_red_with_the_item(
     assert final["result"] == "needs David"
     assert tags["state"] == "failed" and tags["failed_count"] == 1
     assert tags["last_error_item"].endswith("a.png") and "not found" in tags["last_error"]
+
+
+def test_a_refused_clip_fails_a_clip_segment_item() -> None:
+    t, _ = _tracker("clip_segment")
+    t.end_item("NAS/a.mp4", {"kept": 1, "clips": [{"start": 0, "error": "backbone 422"}]}, done=1)
+    seg = _stage(t.raw(), "segments")
+    assert seg["state"] == "failed" and "backbone 422" in seg["last_error"]

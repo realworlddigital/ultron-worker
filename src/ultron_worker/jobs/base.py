@@ -158,6 +158,7 @@ class JobContext:
     timing: ItemTiming = field(default_factory=ItemTiming)  # the runner resets it per item
     backbone: Any = None  # the runner's scoped client, for kinds that publish (catalog_publish)
     on_stage: Callable[[str], None] | None = None  # the runner's stage-lights feed
+    on_stage_flag: Callable[[str, str], None] | None = None
 
     def phase(self, name: str) -> contextlib.AbstractContextManager[None]:
         """Time a block of the current item under ``name`` (see the runner's per-item line)."""
@@ -171,6 +172,11 @@ class JobContext:
         """A multi-stage kind tells the GUI's stage lights which stage the item is on now."""
         if self.on_stage is not None:
             self.on_stage(name)
+
+    def flag_stage(self, name: str, why: str) -> None:
+        """Light ``name`` red for this item though the item goes on (display only)."""
+        if self.on_stage_flag is not None:
+            self.on_stage_flag(name, why)
 
     def __post_init__(self) -> None:
         if self.media_roots is None:
