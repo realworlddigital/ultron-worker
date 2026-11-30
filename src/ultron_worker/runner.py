@@ -346,46 +346,48 @@ class Runner:
                 continue
             where = f" at {rec['done']} item(s) checkpointed" if rec.get("done") is not None else ""
             try:
-                try:
-                    why = f"Cancelled from the Ultron app{where}."
-                    self.bb.transition(tid, "cancelled", note=why)
-                    result = "cancelled"
-                    self.bb.note(tid, f"{why} Ultron won't work this card again.")
-                except BackboneError as exc:
-                    log.info("cancel of %s: -> cancelled refused (%s)", tid, exc)
-                    card = self.bb.card(tid) or {}
-                    if card.get("status") == "in_progress":
-                        self.bb.transition(
-                            tid,
-                            "needs_david",
-                            note=f"{why} Please move it to cancelled.",
-                        )
-                        result = "needs_david"
-                    else:
-                        result = "skipped"
-                    self.bb.note(
+                card = self.bb.card(tid) or {}  # also re-registers it after a restart
+                status = card.get("status")
+                if status not in ("in_progress", "dispatched", "backlog", "needs_david"):
+                    result = f"already {status or 'gone'}"
+                else:
+                    result = self._close_cancelled(tid, status, where)
+                    self.bb.event(
+                        "cancelled",
                         tid,
-                        f"Cancelled from the Ultron app{where}. Ultron stopped working this card "
-                        f"and will not claim it again, but its key can't close a "
-                        f"{card.get('status') or 'queued'} card: please move it to cancelled.",
-                        kind="action",
+                        f"Ultron cancelled {tid} from the app ({result})",
+                        severity="notable",
+                        result=result,
+                        items_done=rec.get("done"),
+                        by=rec.get("by"),
                     )
-                self.bb.event(
-                    "cancelled",
-                    tid,
-                    f"Ultron cancelled {tid} from the app ({result})",
-                    severity="notable",
-                    result=result,
-                    items_done=rec.get("done"),
-                    by=rec.get("by"),
-                )
             except BackboneUnavailable as exc:
                 log.warning("cancel of %s deferred (backbone unreachable): %s", tid, exc)
                 return
-            except BackboneError as exc:
+            except (BackboneError, ScopeViolation) as exc:
                 log.error("cancel of %s refused: %s", tid, exc)
                 result = "refused"
             self.controls.update_hold(tid, reported=True, result=result)
+
+    def _close_cancelled(self, tid: str, status: str, where: str) -> str:
+        why = f"Cancelled from the Ultron app{where}."
+        try:
+            self.bb.transition(tid, "cancelled", note=why)
+            self.bb.note(tid, f"{why} Ultron won't work this card again.")
+            return "cancelled"
+        except BackboneError as exc:
+            log.info("cancel of %s: -> cancelled refused (%s)", tid, exc)
+        result = "skipped"
+        if status == "in_progress":
+            self.bb.transition(tid, "needs_david", note=f"{why} Please move it to cancelled.")
+            result = "needs_david"
+        self.bb.note(
+            tid,
+            f"{why} Ultron stopped working this card and will not claim it again, but its key "
+            f"can't close a {status} card: please move it to cancelled.",
+            kind="action",
+        )
+        return result
 
     def act(self, action: str, task_id: str | None = None) -> dict[str, Any]:
         """A control from the app / status GUI (see :mod:`ultron_worker.controls`)."""
@@ -636,6 +638,8 @@ class Runner:
                         counts=ctx.timing.counts,
                     )
                 )
+            if control := self.controls.halt_for(tid):  # landed during the last item
+                raise _Halted(control)
             self.board.update_current(current_item="writing output")
             ordered: list[tuple[WorkItem, dict[str, Any]]] = [(it, results[it.key]) for it in items]
             output = kind.finalize(spec, ordered, ctx)

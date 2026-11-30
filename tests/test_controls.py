@@ -313,3 +313,36 @@ def test_snapshot_carries_phase_timing_and_controls(make, library, tmp_path) -> 
     assert cur["last_item"]["phases"] and "post" in cur["last_item"]["phases"]
     assert seen[0]["controls"]["queue_paused"] is False
     assert time.time() - seen[0]["ts"] < 60
+
+
+def test_halt_during_the_last_item_still_lands(make, library, tmp_path) -> None:
+    runner, bb, ollama = make()
+    card(bb, "t1", library, tmp_path)
+    act_at(runner, ollama, 5, "stop", "t1")  # 5 items: requested during the last one
+    runner.tick()
+    assert runner.store.job("t1")["done"] == 5 and runner.store.job("t1")["status"] == "stopped"
+    assert bb.tasks["t1"]["status"] == "in_progress" and "ultron.completed" not in bb.actions("t1")
+    ollama.hook = None
+    runner.act("resume", "t1")
+    runner.tick()
+    assert bb.tasks["t1"]["status"] == "done" and len(ollama.calls) == 5
+
+
+def test_pending_cancel_of_a_card_closed_meanwhile_doesnt_wedge_a_restart(
+    make, library, tmp_path
+) -> None:
+    runner, bb, _ = make()
+    card(bb, "t1", library, tmp_path)
+    card(bb, "t2", library, tmp_path)
+    runner.act("pause")
+    runner.tick()
+    runner.act("cancel", "t1")
+    runner.act("unpause")
+    runner.store.close()
+    bb.tasks["t1"]["status"] = "cancelled"  # closed elsewhere before the cancel was delivered
+    again, _, _ = make(bb=bb)
+    again.bb._own.clear()  # a fresh process has seen no cards yet
+    again.tick()
+    assert "t1" not in again.store.control("held")  # settled, then pruned: the card is closed
+    assert bb.transitions.count(("t1", "cancelled")) == 0
+    assert bb.tasks["t2"]["status"] == "done"
