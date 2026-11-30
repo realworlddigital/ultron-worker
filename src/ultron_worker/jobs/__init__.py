@@ -21,6 +21,7 @@ BUILTIN = (
     "ultron_worker.jobs.publish",
     "ultron_worker.jobs.segment",
     "ultron_worker.jobs.embed",
+    "ultron_worker.jobs.prep",
 )
 
 
