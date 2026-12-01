@@ -107,7 +107,8 @@ def test_stop_lands_at_the_next_item_boundary_and_keeps_progress(make, library, 
     runner.act("resume", "t1")
     runner.tick()
     assert bb.tasks["t1"]["status"] == "done"
-    assert len(ollama.calls) == 2 + 5 + 3  # t1 resumed with per-item skips: no image twice
+    # t2 seeds t1's two from its checkpoints and t1's resume seeds t2's: no image twice
+    assert len(ollama.calls) == 2 + 3
     assert "ultron.resume_requested" in bb.actions("t1") and "ultron.resumed" in bb.actions("t1")
 
 

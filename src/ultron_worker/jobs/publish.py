@@ -56,10 +56,11 @@ from .base import (
     atomic_write_text,
 )
 from .transcribe import available, catalog_transcript
-from .vision import FRAME_TIMEOUT, IMAGE_EXTS, VIDEO_EXTS
+from .vision import IMAGE_EXTS, VIDEO_EXTS, run_tool
 
 STORAGE_ID = "nas-main"
 FEEDER = "nas_mirror"
+PROBE_TIMEOUT = 90  # one ffprobe of a share file
 INGESTED_BY = "ultron"
 UNASSIGNED = "unassigned"
 # record.media_asset's org enum. It has no "unassigned" yet, so an entry without an org from
@@ -481,11 +482,11 @@ def _probe(path: Path) -> tuple[dict[str, Any], bool]:
     if not ffprobe:
         return {}, False
     try:
-        proc = subprocess.run(
+        proc = run_tool(
             [ffprobe, "-v", "error", "-show_entries",
              "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate",
              "-of", "json", str(path)],
-            capture_output=True, text=True, timeout=FRAME_TIMEOUT, check=True,
+            timeout=PROBE_TIMEOUT, text=True,
         )  # fmt: skip
         doc = json.loads(proc.stdout or "{}")
     except (subprocess.SubprocessError, OSError, ValueError):

@@ -60,7 +60,12 @@ already exists, every well-formed tagged record whose file still has the same si
 (2 s slack for FAT/SMB copies) counts as done from the start, with no model call; a changed file
 is tagged again, a new file is tagged, and a record written before stamps existed is trusted once
 and backfilled with the current stat. So a superseding card, or a re-run of a folder with new
-files, tags only what is new or changed (`params.ignore_index: true` re-tags everything). The
+files, tags only what is new or changed (`params.ignore_index: true` re-tags everything). A
+file the output index doesn't list is also done from the start when the media root's
+`_index\all-tags.jsonl`, or this runner's checkpoint of an earlier vision_tag job (e.g. one
+cancelled mid-folder, which never wrote its index), has a tagged record for the same path
+with the same size and mtime; a file the index lists as skipped/failed is tagged again, and an
+unreadable index seeds nothing. The
 SQLite checkpoint stays the within-run crash layer. After each completion the media root's
 `_index\catalog.jsonl` (one entry per indexed folder: `root`, `folder`, `index`, `files`,
 `tagged`, `skipped`, `failed`, `model`, `updated_at`; upserted on `root` + `folder`, where
@@ -90,10 +95,21 @@ frame scratch dirs a hard kill left under `state_dir\jobs\<task>\frames`.
    instead of holding the queue; that failure reads `copy to scratch stalled|timed out|failed|
    incomplete: ...`, is checkpointed as `failed` and retried from the checkpoint on the next
    attempt, while `unreadable video` is kept for a copy that landed but won't probe) and every
-   ffprobe/ffmpeg seek reads that local copy (per-frame seeks over the NAS share hung); a frame call slower than 90 s is killed and logged as a
-   WARNING naming the file and frame index, and video lines end with `frame_timeouts N` (also
-   in the record and checkpoint as `frame_timeouts`, and in progress events'
-   `last_item.counts`).
+   ffprobe/ffmpeg seek reads that local copy (per-frame seeks over the NAS share hung). Each
+   frame is the keyframe at or before its position (`-skip_frame nokey -noaccurate_seek`:
+   one keyframe decoded however long the GOP; a frame-accurate seek into long-GOP 4K HEVC
+   decodes every frame from the keyframe), with stdin detached (`-nostdin`, stdin
+   `/dev/null`: under the desktop app an inherited stdin is the app's pipe). A position whose
+   keyframe call fails gets one frame-accurate try. Frame policy, per video: each ffprobe/
+   ffmpeg call is killed after 20 s (`FRAME_TIMEOUT`) and logged as a WARNING naming the file
+   and frame index; the item stops extracting after 2 timed-out calls
+   (`MAX_FRAME_TIMEOUTS`) or 60 s of frame calls (`FRAMES_BUDGET`), so a video that can't be
+   sampled costs at most ~80 s, then is tagged from the frames it got or skipped with
+   `frame extraction timed out: N frame call(s) ran past 20s ... (<codec profile WxH pix_fmt
+   fps duration>)` (or `frame extraction failed: <ffmpeg error> (...)`). Video lines end with
+   `frame_timeouts N` (also in the record and checkpoint as `frame_timeouts`, and in progress
+   events' `last_item.counts`). clip_segment's per-clip frames stay frame-accurate (90 s per
+   call).
 3. **Progress.** `ultron.progress` events (done/total, current file) go out at most every
    `progress_seconds`. For job kinds that time phases (vision_tag, and every kind that calls the
    model), an event sent after an item appends that item's phases after the unchanged

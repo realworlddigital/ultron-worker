@@ -1,9 +1,9 @@
 """vision_tag: catalog/tag images and videos with the local Ollama vision model.
 
 Images go to the model as they are (downscaled first when Pillow is installed); videos are
-copied once into the item's scratch dir, sampled into ``params.video_frames`` frames with ffmpeg
-from that local copy and tagged from those frames together. A frame call that times out or
-fails is logged and counted, never silently dropped.
+copied once into the item's scratch dir, sampled into ``params.video_frames`` keyframes with
+ffmpeg from that local copy and tagged from those frames together. A frame call that times out
+or fails is logged and counted, never silently dropped, and the frame policy bounds each item.
 Without ffmpeg, videos are listed as skipped (never silently dropped).
 """
 
@@ -24,7 +24,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..catalog import file_stamp, has_stamp, stamp_matches, update_catalog
+from ..catalog import (
+    ALL_TAGS_NAME,
+    CATALOG_DIR,
+    file_stamp,
+    has_stamp,
+    stamp_matches,
+    update_catalog,
+)
 from ..media import load_index
 from ..ollama import OllamaError, OllamaModelMissing, OllamaUnavailable
 from . import register
@@ -83,7 +90,13 @@ COPY_FLOOR_BYTES_PER_S = 250_000  # backstop for a trickle: COPY_STALL_SECONDS +
 COPY_POLL = 0.5  # seconds between scratch-copy stall/stop checks
 COPY_LOG_SECONDS = 60  # a long copy logs its progress this often
 COPY_ASLEEP_SECONDS = 30  # a poll that took this much longer than COPY_POLL: the laptop slept
-FRAME_TIMEOUT = 90  # per local ffprobe/ffmpeg call: slower than this is broken, not slow
+# Frame policy, per item. A frame call decodes one keyframe (see ``frame_cmd``): well under a
+# second for 4K 10-bit HEVC, so a call past FRAME_TIMEOUT is hung, not slow. An item stops
+# extracting after MAX_FRAME_TIMEOUTS timed-out calls or once its calls have used FRAMES_BUDGET,
+# so a video that can't be sampled costs at most FRAME_TIMEOUT (probe) + FRAMES_BUDGET.
+FRAME_TIMEOUT = 20  # one local ffprobe/ffmpeg call
+FRAMES_BUDGET = 60  # every frame call of one item together
+MAX_FRAME_TIMEOUTS = 2
 CAPTION_MAX = 600
 TAG_MAX = 40
 TAG_MAX_WORDS = 5
@@ -211,41 +224,101 @@ class VisionTag(JobKind):
     def seed(
         self, spec: JobSpec, items: list[WorkItem], ctx: JobContext
     ) -> dict[str, dict[str, Any]]:
-        """Files the job's existing output index already has tagged and that haven't changed
-        since (same size + mtime) are done. A record without a stamp (written before stamps
-        existed) is trusted once and backfilled with the file's current stat."""
+        """Files already tagged and unchanged since (same size + mtime) are done, without a
+        copy, frame or model call. Sources, first match wins: the job's existing output index
+        (a record without a stamp, written before stamps existed, is trusted once and
+        backfilled with the file's current stat), then the media root's catalog
+        (``_index/all-tags.jsonl``), then this runner's checkpoints from earlier vision_tag
+        jobs, e.g. one cancelled mid-folder that never wrote its index. The last two need a
+        stamp. ``params.ignore_index`` re-tags everything."""
         ctx.cache["seeded"], ctx.cache["backfilled"] = 0, 0
+        ctx.cache["seeded_from"] = {}
         if spec.params.get("ignore_index"):
             return {}
-        out = ctx.allowed(spec.output, what="output target")
-        if not out.is_file():
-            return {}
         roots = ctx.media_roots
-        try:
-            index = load_index(out, roots)
-        except (OSError, ValueError) as exc:
-            log.warning("output index %s can't be read, nothing seeded from it: %s", out, exc)
+        index = self._index_records(spec, ctx)
+        if index is None:  # an unreadable index: re-tag rather than trust anything else
             return {}
-        known = {roots.identity(r): r for r in index if "skipped" not in r and is_tag_record(r)}
+        catalog: dict[tuple[str, str], dict[str, Any]] | None = None
+        earlier: dict[str, Any] | None = None
         seeded: dict[str, dict[str, Any]] = {}
+        sources: dict[str, int] = {}
         for item in items:
             path = item.payload["path"]
-            record = known.get(roots.identity({"path": path}))
-            if record is None:
-                continue
+            ident = roots.identity({"path": path})
             try:
                 stamp = file_stamp(path)
             except OSError:
                 continue
-            if has_stamp(record):
-                if not stamp_matches(record, stamp):
-                    continue  # the file changed since it was tagged: tag it again
-            else:
-                record = {**record, **stamp}
+            record = index.get(ident)
+            if record is not None and ("skipped" in record or not is_tag_record(record)):
+                continue  # the index says it isn't tagged: no other source overrides that
+            if record is not None and not has_stamp(record):
+                seeded[item.key] = {**record, **stamp, "path": path}
                 ctx.cache["backfilled"] += 1
-            seeded[item.key] = {**record, "path": path}
+                sources["index"] = sources.get("index", 0) + 1
+                continue
+            if record is not None:
+                if stamp_matches(record, stamp):
+                    seeded[item.key] = {**record, "path": path}
+                    sources["index"] = sources.get("index", 0) + 1
+                continue  # changed since the index tagged it
+            if catalog is None:
+                catalog = self._catalog_records(items, ctx)
+            if earlier is None:
+                earlier = ctx.earlier() if ctx.earlier else {}
+            for source, found in (
+                ("catalog", catalog.get(ident)),
+                ("earlier", earlier.get(item.key)),
+            ):
+                if (
+                    isinstance(found, dict)
+                    and "skipped" not in found
+                    and is_tag_record(found)
+                    and has_stamp(found)
+                    and stamp_matches(found, stamp)
+                ):
+                    seeded[item.key] = {**roots.normalize(found), "path": path}
+                    sources[source] = sources.get(source, 0) + 1
+                    break
         ctx.cache["seeded"] = len(seeded)
+        ctx.cache["seeded_from"] = sources
         return seeded
+
+    def _index_records(self, spec: JobSpec, ctx: JobContext) -> dict[tuple[str, str], Any] | None:
+        """The output index's records by identity, tagged or not; None if it can't be read."""
+        roots = ctx.media_roots
+        out = ctx.allowed(spec.output, what="output target")
+        if not out.is_file():
+            return {}
+        try:
+            index = load_index(out, roots)
+        except (OSError, ValueError) as exc:
+            log.warning("output index %s can't be read, nothing seeded from it: %s", out, exc)
+            return None
+        return {roots.identity(r): r for r in index}
+
+    def _catalog_records(
+        self, items: list[WorkItem], ctx: JobContext
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Tag records of the catalogs (``_index/all-tags.jsonl``) of the items' media roots."""
+        roots = ctx.media_roots
+        names = {found[0] for it in items if (found := roots.relativize(it.payload["path"]))}
+        records: dict[tuple[str, str], dict[str, Any]] = {}
+        for name in sorted(names):
+            base = roots.resolve(name, "")
+            if base is None:
+                continue
+            try:
+                where = ctx.allowed(str(Path(base) / CATALOG_DIR / ALL_TAGS_NAME), what="catalog")
+                if not where.is_file():
+                    continue
+                found = load_index(where, roots)
+            except (OSError, ValueError, JobError) as exc:
+                log.warning("catalog of %s can't be read, nothing seeded from it: %s", name, exc)
+                continue
+            records.update((roots.identity(r), r) for r in found if is_tag_record(r))
+        return records
 
     def run_item(self, item: WorkItem, spec: JobSpec, ctx: JobContext) -> dict[str, Any]:
         path = Path(item.payload["path"])
@@ -406,84 +479,62 @@ class VisionTag(JobKind):
     def _frames(self, path: Path, scratch: Path, n: int, ctx: JobContext) -> list[Path]:
         """Sample ``n`` frames. The video is copied into the item's scratch dir first (one
         sequential read over the share) and every probe/seek runs against that local copy:
-        per-frame seeks straight off the NAS share hung until the timeout. A frame call that
-        times out or fails is logged and dropped; the timeouts are counted on the item."""
+        per-frame seeks straight off the NAS share hung until the timeout. Each frame is the
+        keyframe at or before its position (``frame_cmd``); a position whose keyframe call
+        fails gets one frame-accurate try. Timeouts are counted on the item, and the policy
+        above (``FRAME_TIMEOUT``, ``MAX_FRAME_TIMEOUTS``, ``FRAMES_BUDGET``) bounds the item."""
         ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
         if not ffmpeg or not ffprobe:
             raise ItemFailed("video skipped: ffmpeg/ffprobe not found on PATH")
         scratch.mkdir(parents=True, exist_ok=True)
         local = scratch / f"source{path.suffix.lower()}"
         self._copy(path, local, ctx)
-        try:
-            probe = subprocess.run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(local),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=FRAME_TIMEOUT,
-                check=True,
-            )
-            duration = float(probe.stdout.strip() or 0)
-        except (subprocess.SubprocessError, OSError, ValueError) as exc:
-            raise ItemFailed(f"unreadable video: {exc}") from exc
+        duration, about = probe_video(ffprobe, local)
         frames: list[Path] = []
         timeouts = failures = 0
+        errors: list[str] = []
         wanted = max(1, n)
+        deadline = time.monotonic() + FRAMES_BUDGET
         for i in range(wanted):
-            at = duration * (i + 1) / (n + 1) if duration > 0 else 0
+            at = duration * (i + 1) / (wanted + 1) if duration > 0 else 0
             out = scratch / f"frame{i:02d}.jpg"
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-v",
-                        "error",
-                        "-y",
-                        "-ss",
-                        f"{at:.2f}",
-                        "-i",
-                        str(local),
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        f"scale='min({FRAME_SIDE},iw)':-2",
-                        str(out),
-                    ],
-                    capture_output=True,
-                    timeout=FRAME_TIMEOUT,
-                    check=True,
-                )
-            except subprocess.TimeoutExpired:
-                timeouts += 1
-                log.warning(
-                    "vision_tag %s: frame %d/%d (at %.2fs) timed out after %gs; dropped",
-                    path, i, wanted, at, FRAME_TIMEOUT,
-                )  # fmt: skip
-                continue
-            except (subprocess.SubprocessError, OSError) as exc:
-                failures += 1
-                log.warning(
-                    "vision_tag %s: frame %d/%d (at %.2fs) failed; dropped: %s",
-                    path, i, wanted, at, _ffmpeg_error(exc),
-                )  # fmt: skip
-                continue
-            if out.is_file():
-                frames.append(out)
+            for keyframe in (True, False):
+                left = deadline - time.monotonic()
+                if timeouts >= MAX_FRAME_TIMEOUTS or left <= 0:
+                    break
+                limit = min(FRAME_TIMEOUT, left)
+                try:
+                    run_tool(frame_cmd(ffmpeg, local, at, out, keyframe=keyframe), timeout=limit)
+                except subprocess.TimeoutExpired:
+                    timeouts += 1
+                    log.warning(
+                        "vision_tag %s: frame %d/%d (at %.2fs) timed out after %gs; dropped",
+                        path, i, wanted, at, limit,
+                    )  # fmt: skip
+                    break
+                except (subprocess.SubprocessError, OSError) as exc:
+                    failures += 1
+                    errors.append(_ffmpeg_error(exc))
+                    log.warning(
+                        "vision_tag %s: frame %d/%d (at %.2fs, %s) failed: %s",
+                        path, i, wanted, at, "keyframe" if keyframe else "accurate",
+                        _ffmpeg_error(exc),
+                    )  # fmt: skip
+                    continue
+                if out.is_file() and out.stat().st_size:
+                    frames.append(out)
+                    break
         ctx.count("frame_timeouts", timeouts)
-        if not frames:
+        if frames:
+            return frames
+        spent = FRAMES_BUDGET - max(0.0, deadline - time.monotonic())
+        if timeouts:
             raise ItemFailed(
-                f"no frames could be extracted ({timeouts} of {wanted} frame calls timed out "
-                f"after {FRAME_TIMEOUT:g}s, {failures} failed)"
+                f"frame extraction timed out: {timeouts} frame call(s) ran past {FRAME_TIMEOUT:g}s "
+                f"with no frame extracted; gave up after {spent:.0f}s ({about})"
             )
-        return frames
+        detail = errors[-1] if errors else "ffmpeg wrote no frame"
+        raise ItemFailed(f"frame extraction failed: {detail} ({about})")
 
     def finalize(
         self, spec: JobSpec, results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext
@@ -522,7 +573,7 @@ class VisionTag(JobKind):
         if failed:
             summary += f", {len(failed)} failed"
         if ctx.cache.get("seeded"):
-            summary += f" ({ctx.cache['seeded']} unchanged since the existing index, not re-tagged)"
+            summary += f" ({_seeded_note(ctx)}, not re-tagged)"
         if earlier:
             summary += f" (merged with {len(earlier)} earlier index(es))"
         catalog = update_catalog(
@@ -539,6 +590,72 @@ class VisionTag(JobKind):
             model=spec.model,
         )
         return Output(paths=[str(out)], summary=f"{summary}; {catalog}")
+
+
+def run_tool(argv: list[str], *, timeout: float, text: bool = False) -> subprocess.CompletedProcess:
+    """Run ffprobe/ffmpeg with stdin detached. ffmpeg polls its stdin for keys every 0.5 s once
+    a call runs past 0.5 s; under the desktop app the runner's stdin is the app's pipe, which
+    the runner's own stdin thread is blocked reading, and on Windows that poll on the inherited
+    pipe waits for the read to finish: the call hangs until it is killed."""
+    return subprocess.run(
+        argv, stdin=subprocess.DEVNULL, capture_output=True, text=text, timeout=timeout, check=True
+    )
+
+
+def frame_cmd(
+    ffmpeg: str, local: Path, at: float, out: Path, *, keyframe: bool = True
+) -> list[str]:
+    """One JPEG of ``local`` near ``at`` seconds. ``keyframe``: the keyframe at or before ``at``,
+    decoding nothing else (one keyframe however long the GOP); otherwise frame-accurate, which
+    decodes from that keyframe up to ``at``."""
+    seek = ["-skip_frame", "nokey", "-noaccurate_seek"] if keyframe else []
+    return [
+        ffmpeg, "-nostdin", "-v", "error", "-y", "-threads", "1", *seek, "-ss", f"{at:.2f}",
+        "-i", str(local), "-an", "-sn", "-dn", "-frames:v", "1",
+        "-vf", f"scale='min({FRAME_SIDE},iw)':-2", str(out),
+    ]  # fmt: skip
+
+
+def probe_video(ffprobe: str, local: Path) -> tuple[float, str]:
+    """(duration, a short description of the video stream for error messages); ItemFailed
+    ("unreadable video") when ffprobe can't read it or it has no video stream."""
+    try:
+        probe = run_tool(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "format=duration:stream=codec_name,profile,width,height,pix_fmt,avg_frame_rate",
+             "-of", "json", str(local)],
+            timeout=FRAME_TIMEOUT, text=True,
+        )  # fmt: skip
+        doc = json.loads(probe.stdout or "{}")
+        duration = float((doc.get("format") or {}).get("duration") or 0)
+    except subprocess.TimeoutExpired as exc:
+        raise ItemFailed(f"unreadable video: ffprobe timed out after {FRAME_TIMEOUT:g}s") from exc
+    except (subprocess.SubprocessError, OSError, ValueError, AttributeError) as exc:
+        raise ItemFailed(f"unreadable video: {_ffmpeg_error(exc)}") from exc
+    streams = doc.get("streams") or []
+    if not streams or not isinstance(streams[0], dict):
+        raise ItemFailed("unreadable video: no video stream")
+    v = streams[0]
+    about = " ".join(
+        str(x)
+        for x in (
+            v.get("codec_name"), v.get("profile"), f"{v.get('width')}x{v.get('height')}",
+            v.get("pix_fmt"), f"{v.get('avg_frame_rate')} fps", f"{duration:.1f}s",
+        )
+        if x
+    )  # fmt: skip
+    return duration, about
+
+
+def _seeded_note(ctx: JobContext) -> str:
+    """'5 unchanged since the existing index' or '9 unchanged since tagged (3 from the existing
+    index, 6 from earlier jobs)'."""
+    words = {"index": "the existing index", "catalog": "the catalog", "earlier": "earlier jobs"}
+    sources = ctx.cache.get("seeded_from") or {"index": ctx.cache["seeded"]}
+    if list(sources) == ["index"]:
+        return f"{ctx.cache['seeded']} unchanged since the existing index"
+    parts = ", ".join(f"{n} from {words[k]}" for k, n in sources.items() if n)
+    return f"{ctx.cache['seeded']} unchanged since tagged ({parts})"
 
 
 def _failed(result: dict[str, Any]) -> dict[str, Any]:

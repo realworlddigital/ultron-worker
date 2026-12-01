@@ -190,6 +190,17 @@ class Store:
             ).fetchall()
         return {r["key"]: json.loads(r["result"]) for r in rows}
 
+    def earlier_results(self, kind: str, task_id: str) -> dict[str, Any]:
+        """Item results checkpointed by every other job of ``kind`` (any status: a cancelled
+        job's finished items count), by item key; the latest result for a key wins."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT i.key, i.result FROM items i JOIN jobs j ON j.task_id = i.task_id "
+                "WHERE j.kind=? AND i.task_id<>? ORDER BY i.done_at",
+                (kind, task_id),
+            ).fetchall()
+        return {r["key"]: json.loads(r["result"]) for r in rows}
+
     def item_timing(self, task_id: str, key: str) -> dict[str, float] | None:
         with self._lock:
             row = self._db.execute(

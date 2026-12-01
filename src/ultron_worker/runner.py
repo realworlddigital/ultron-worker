@@ -566,6 +566,7 @@ class Runner:
             work_dir=work_dir,
             stop=self.stop,
             backbone=self.bb,
+            earlier=lambda: self.store.earlier_results(spec.kind, tid),
         )
         ctx.ollama = TimedOllama(self.ollama, ctx)
         kind.validate(spec, ctx)
