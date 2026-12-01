@@ -73,14 +73,14 @@ from .publish import (
 )
 from .vision import (
     FILLER_TAGS,
-    FRAME_SIDE,
-    FRAME_TIMEOUT,
     VIDEO_EXTS,
     TagParseError,
     VisionTag,
     _ffmpeg_error,
     _json_object,
+    frame_cmd,
     parse_tags,
+    run_tool,
 )
 
 log = logging.getLogger("ultron")
@@ -90,7 +90,8 @@ INGESTED_BY = "ultron"
 ASSET_ID = re.compile(r"mas_[0-9a-f]{24}")
 STATE_DIR = "segments"
 STATE_VERSION = 1
-ANALYSIS_SECONDS_PER_MEDIA_SECOND = 2.0  # ffmpeg analysis deadline: FRAME_TIMEOUT + this x length
+CALL_TIMEOUT = 90  # one frame-accurate frame call; also the fixed part of the analysis deadline
+ANALYSIS_SECONDS_PER_MEDIA_SECOND = 2.0  # ffmpeg analysis deadline: CALL_TIMEOUT + this x length
 POLL = 0.5
 NAMED_MAX = 20
 IDS_MAX = 200  # clip ids named in the note; the report has all of them
@@ -575,12 +576,13 @@ def _analyse(
     db = float(spec.params.get("silence_db", DEFAULTS["silence_db"]))
     dur = float(spec.params.get("silence_min_sec", DEFAULTS["silence_min_sec"]))
     cmd = [
-        shutil.which("ffmpeg") or "ffmpeg", "-hide_banner", "-nostats", "-i", str(local),
+        shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-hide_banner", "-nostats",
+        "-i", str(local),
         "-vf", f"fps=5,scale=320:-2,select='gt(scene,{thr:g})',showinfo",
         "-af", f"silencedetect=noise={db:g}dB:d={dur:g}",
         "-f", "null", "-",
     ]  # fmt: skip
-    stderr = _run(cmd, FRAME_TIMEOUT + duration * ANALYSIS_SECONDS_PER_MEDIA_SECOND, ctx)
+    stderr = _run(cmd, CALL_TIMEOUT + duration * ANALYSIS_SECONDS_PER_MEDIA_SECOND, ctx)
     return parse_analysis(stderr, duration)
 
 
@@ -604,9 +606,12 @@ def parse_analysis(stderr: str, duration: float) -> tuple[list[float], list[tupl
 
 
 def _run(cmd: list[str], deadline: float, ctx: JobContext) -> str:
-    """Run ffmpeg in a child with a deadline, killed on a runner stop; its stderr."""
+    """Run ffmpeg in a child with a deadline, killed on a runner stop; its stderr. stdin is
+    detached: see :func:`run_tool`."""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
     except OSError as exc:
         raise JobError(f"ffmpeg can't start: {exc}", retryable=True) from exc
     started = time.monotonic()
@@ -642,11 +647,8 @@ def _frames(local: Path, seg: dict[str, Any], scratch: Path, n: int, ctx: JobCon
         out = scratch / f"frame{i:02d}.jpg"
         with ctx.phase("frames"):
             try:
-                subprocess.run(
-                    [ffmpeg, "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", str(local),
-                     "-frames:v", "1", "-vf", f"scale='min({FRAME_SIDE},iw)':-2", str(out)],
-                    capture_output=True, timeout=FRAME_TIMEOUT, check=True,
-                )  # fmt: skip
+                # frame-accurate: a clip's frames must fall inside its own range
+                run_tool(frame_cmd(ffmpeg, local, at, out, keyframe=False), timeout=CALL_TIMEOUT)
             except (subprocess.SubprocessError, OSError) as exc:
                 log.warning("clip_segment %s: frame at %.2fs dropped: %s", local, at,
                             _ffmpeg_error(exc))  # fmt: skip

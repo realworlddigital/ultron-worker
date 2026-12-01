@@ -23,7 +23,8 @@ for a; do last=$a; done
 [ -n "$STUB_PROBE_FAIL" ] && { echo "moov atom not found" >&2; exit 1; }
 state=probe; [ -f "$last" ] || state=probe-missing
 echo "$state $last" >> "$STUB_LOG"
-echo 10.0
+echo '{"streams": [{"codec_name": "hevc", "width": 3840, "height": 2160}],'
+echo ' "format": {"duration": "10.0"}}'
 """
 FFMPEG = """#!/bin/sh
 ss=""; in=""; prev=""
@@ -33,6 +34,8 @@ for a; do
   prev=$a; last=$a
 done
 echo "ffmpeg $ss $in" >> "$STUB_LOG"
+echo "stdin $(readlink /proc/self/fd/0 2>/dev/null || echo unknown)" >> "$STUB_LOG"
+case " $* " in *" -nostdin "*) ;; *) echo "no -nostdin" >> "$STUB_LOG";; esac
 case " $STUB_HANG " in *" $ss "*) exec sleep 5;; esac
 printf 'jpg' > "$last"
 """
@@ -113,20 +116,71 @@ def test_frame_timeout_is_logged_and_counted(make, tmp_path, stubs, monkeypatch,
     assert "frame_timeouts 1" in event["summary"]
 
 
-def test_every_frame_timing_out_still_fails_the_item(make, tmp_path, stubs, monkeypatch, caplog):
+def test_hung_frame_calls_fail_the_item_fast(make, tmp_path, stubs, monkeypatch, caplog):
+    """Every seek hangs: the item stops after MAX_FRAME_TIMEOUTS calls (not one per frame) and
+    is skipped with a distinct error naming the policy and the video stream."""
     monkeypatch.setenv("STUB_HANG", "2.00 4.00 6.00 8.00")
     video = _share_video(tmp_path)
     runner, bb, ollama = make()
     bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    started = time.monotonic()
     with caplog.at_level(logging.INFO, logger="ultron"):
         runner.tick()
+    assert time.monotonic() - started < 2 * vision.MAX_FRAME_TIMEOUTS * vision.FRAME_TIMEOUT + 2
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert sum("timed out" in w for w in warnings) == 4
+    assert sum("timed out" in w for w in warnings) == vision.MAX_FRAME_TIMEOUTS == 2
+    assert sum(c.startswith("ffmpeg") for c in stubs.read_text().splitlines()) == 2
     result = runner.store.item_results("t1")[str(video.resolve())]
-    assert "4 of 4 frame calls timed out" in result["skipped"]
+    assert result["skipped"].startswith("frame extraction timed out: 2 frame call(s) ran past")
+    assert "hevc" in result["skipped"] and "3840x2160" in result["skipped"]
     assert not ollama.calls
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("item ")]
-    assert " skipped in " in line and "frame_timeouts 4" in line
+    assert " skipped in " in line and "frame_timeouts 2" in line
+
+
+def test_frames_budget_bounds_the_item(make, tmp_path, stubs, monkeypatch) -> None:
+    monkeypatch.setenv("STUB_HANG", "2.00 4.00 6.00 8.00")
+    monkeypatch.setattr(vision, "MAX_FRAME_TIMEOUTS", 99)
+    monkeypatch.setattr(vision, "FRAMES_BUDGET", 1.2)  # room for 2.4 calls of 0.5 s
+    video = _share_video(tmp_path)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    started = time.monotonic()
+    runner.tick()
+    assert time.monotonic() - started < 3
+    assert sum(c.startswith("ffmpeg") for c in stubs.read_text().splitlines()) == 3
+    result = runner.store.item_results("t1")[str(video.resolve())]
+    assert result["skipped"].startswith("frame extraction timed out: 3 frame call(s)")
+
+
+def test_frame_calls_never_inherit_the_runners_stdin(make, tmp_path, stubs) -> None:
+    """Under the desktop app the runner's stdin is the app's pipe; ffmpeg must not see it."""
+    video = _share_video(tmp_path)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    runner.tick()
+    calls = stubs.read_text().splitlines()
+    stdins = [c for c in calls if c.startswith("stdin ")]
+    assert len(stdins) == 4 and all(c == "stdin /dev/null" for c in stdins)
+    assert "no -nostdin" not in calls
+
+
+def test_failed_keyframe_call_gets_one_accurate_try(make, tmp_path, stubs, monkeypatch) -> None:
+    fail_keyframe = (
+        'case " $* " in *" -skip_frame nokey "*) echo "keyframe" >> "$STUB_LOG"; '
+        'echo "bad keyframe" >&2; exit 1;; esac\n'
+    )
+    script = tmp_path / "bin" / "ffmpeg"
+    body = script.read_text().replace('echo "ffmpeg $ss', fail_keyframe + 'echo "ffmpeg $ss', 1)
+    script.write_text(body)
+    video = _share_video(tmp_path)
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(video.parent)], output=str(tmp_path / "tags.jsonl"))
+    runner.tick()
+    calls = stubs.read_text().splitlines()
+    assert calls.count("keyframe") == 4 and sum(c.startswith("ffmpeg") for c in calls) == 4
+    result = runner.store.item_results("t1")[str(video.resolve())]
+    assert result["frames"] == 4 and result["frame_timeouts"] == 0
 
 
 def test_stalled_scratch_copy_is_bounded_and_fails_as_a_copy_failure(

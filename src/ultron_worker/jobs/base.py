@@ -158,6 +158,8 @@ class JobContext:
     timing: ItemTiming = field(default_factory=ItemTiming)  # the runner resets it per item
     backbone: Any = None  # the runner's scoped client, for kinds that publish (catalog_publish)
     on_stage: Callable[[str], None] | None = None  # the runner's stage-lights feed
+    # the runner's checkpoints from this kind's other jobs: {item key: result}
+    earlier: Callable[[], dict[str, Any]] | None = None
 
     def phase(self, name: str) -> contextlib.AbstractContextManager[None]:
         """Time a block of the current item under ``name`` (see the runner's per-item line)."""

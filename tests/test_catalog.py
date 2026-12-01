@@ -346,3 +346,48 @@ def test_an_output_named_as_a_catalog_file_is_not_overwritten(make, library, tmp
     assert "the output is a catalog file itself" in note(bb, "t1")
     assert len(rows(out)) == 5 and all(r["tags"] for r in rows(out))
     assert not (tmp_path / CATALOG_DIR / TOC_NAME).exists()
+
+
+# ---- resume without an index: a cancelled job, a different output ------------
+def test_a_fresh_card_after_a_cancelled_job_skips_what_it_tagged(make, library) -> None:
+    runner, bb, ollama = make()
+    bb.add("t1", inputs=[str(library)], output=str(library / "tags.jsonl"))
+
+    def hook(i: int) -> None:
+        if i == 3:
+            runner.act("cancel", "t1")
+
+    ollama.hook = hook
+    runner.tick()  # halts after item 3, cancelled: no index written
+    ollama.hook = None
+    runner.tick()
+    assert runner.store.job("t1")["done"] == 3
+    ollama.calls.clear()
+    tag(runner, bb, "t2", library)
+    assert len(ollama.calls) == 2  # only the two never tagged
+    assert len(rows(library / "tags.jsonl")) == 5
+    assert "3 unchanged since tagged (3 from earlier jobs)" in note(bb, "t2")
+
+
+def test_earlier_checkpoint_of_a_changed_file_is_not_trusted(make, library) -> None:
+    runner, bb, ollama = make()
+    tag(runner, bb, "t1", library)
+    (library / "tags.jsonl").unlink()
+    st = os.stat(library / "a.png")
+    os.utime(library / "a.png", (st.st_atime, st.st_mtime + 100))
+    ollama.calls.clear()
+    tag(runner, bb, "t2", library)
+    assert [Path(c["images"][0]).name for c in ollama.calls] == ["a.png"]
+
+
+def test_catalog_seeds_a_card_with_a_new_output(make, library, tmp_path) -> None:
+    runner, bb, ollama = make()
+    tag(runner, bb, "t1", library)
+    assert (tmp_path / CATALOG_DIR / ALL_TAGS_NAME).is_file()
+    fresh, bb2, ollama2 = make()  # another runner: no checkpoints of its own
+    bb2.add("t9", inputs=[str(library)], output=str(library / "other.jsonl"))
+    fresh.tick()
+    assert bb2.tasks["t9"]["status"] == "done", bb2.notes
+    assert ollama2.calls == []
+    assert len(rows(library / "other.jsonl")) == 5
+    assert "5 unchanged since tagged (5 from the catalog)" in note(bb2, "t9")
