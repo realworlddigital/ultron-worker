@@ -433,3 +433,141 @@ def test_backfill_transcribes_only_missing_audio_or_video(run, monkeypatch):
     bb, _, report = run("replay", orgs=ORGS, transcription_model="small")
     assert len(seen) == 2 and report["totals"]["updated"] == 0
     assert {k: v["version"] for k, v in bb.assets.items()} == versions
+
+
+def test_einval_in_hash_retries_transient_and_isolates_persistent_across_large_folder(
+    make, cfg, tmp_path, monkeypatch
+) -> None:
+    import errno
+
+    base = tmp_path / "nas" / ROOT
+    folder_rel = "Guild Hall/Christmas Fair"
+    folder = base / folder_rel
+    folder.mkdir(parents=True)
+    records = []
+    for i in range(60):
+        name = f"item_{i:03d}.jpg"
+        p = folder / name
+        p.write_bytes(PNG + f"-{i:03d}".encode())
+        records.append(
+            {
+                "root": ROOT,
+                "relpath": f"{folder_rel}/{name}",
+                **catalog.file_stamp(p),
+                "media": "image",
+                "caption": f"caption {i}",
+                "tags": ["fair", f"item{i}"],
+            }
+        )
+    (folder / "tags.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (base / "_index").mkdir()
+    (base / "_index" / "catalog.jsonl").write_text(
+        json.dumps(
+            {
+                "root": ROOT,
+                "folder": folder_rel,
+                "index": f"{folder_rel}/tags.jsonl",
+                "files": 60,
+                "tagged": 60,
+                "skipped": 0,
+                "failed": 0,
+            }
+        )
+        + "\n"
+    )
+
+    real_sha = publish.sha256
+    transient_hits = 0
+
+    def flaky_sha(path, stop=None):
+        nonlocal transient_hits
+        name = Path(path).name
+        if name == "item_010.jpg" and transient_hits == 0:
+            transient_hits += 1
+            raise OSError(errno.EINVAL, "Invalid argument")
+        if name == "item_035.jpg":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_sha(path, stop)
+
+    monkeypatch.setattr(publish, "sha256", flaky_sha)
+    monkeypatch.setattr(publish, "HASH_BACKOFF", 0.0)
+    monkeypatch.setattr(
+        publish, "_probe", lambda path: ({"width": 1, "height": 1, "codec": "png"}, True)
+    )
+
+    config = replace(cfg, media_roots=((ROOT, str(base)),))
+    runner, bb, _ = make(config=config)
+    out = tmp_path / "out" / "christmas.json"
+    bb.add(
+        "t_fair",
+        kind="catalog_publish",
+        model=None,
+        inputs=[f"{ROOT}/{folder_rel}"],
+        output=str(out),
+        params={"orgs": {f"{ROOT}/{folder_rel}": "guild_hall"}, "embed": False},
+    )
+    runner.tick()
+    assert bb.tasks["t_fair"]["status"] == "done", bb.events
+    report = json.loads(out.read_text())
+    assert report["totals"]["created"] == 59
+    assert report["totals"]["failed"] == 1
+    assert transient_hits == 1
+    failed_rows = [r for r in report["items"] if r["outcome"] == "failed"]
+    assert len(failed_rows) == 1
+    assert failed_rows[0]["path"].endswith("item_035.jpg")
+    assert "Invalid argument" in failed_rows[0]["skipped"]
+    notes = [n["body"] for t, n in bb.notes if t == "t_fair" and n["body"].startswith("Ultron fin")]
+    assert "Not published (failed): 1:" in notes[-1] and "item_035.jpg" in notes[-1]
+    written = [json.loads(x) for x in (folder / "tags.jsonl").read_text().splitlines()]
+    assert sum(1 for r in written if "content_hash" in r) == 59
+
+
+def test_einval_in_stat_fsync_and_deferred_flush_do_not_kill_run(run, raw, monkeypatch) -> None:
+    import errno
+    import os
+
+    real_stat = publish.file_stamp
+
+    def bad_stat(path):
+        if Path(path).name == "C002.mov":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_stat(path)
+
+    def einval_fsync(fd):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(publish, "file_stamp", bad_stat)
+    monkeypatch.setattr(os, "fsync", einval_fsync)
+    bb, note, report = run(orgs=ORGS, embed=False)
+    assert report["totals"]["created"] == 2
+    assert report["totals"]["duplicates"] == 1
+    assert report["totals"]["failed"] == 1
+    assert "C002.mov" in note and "Invalid argument" in note
+
+
+def test_flush_oserror_is_deferred_not_fatal(raw, monkeypatch) -> None:
+    import errno
+    from types import SimpleNamespace
+
+    from ultron_worker.media import MediaRoots
+
+    ctx = SimpleNamespace(cache={}, media_roots=MediaRoots({ROOT: str(raw)}))
+    index = raw / NATICK / "tags.jsonl"
+    rec = _index(raw)[1]
+    key = ctx.media_roots.identity(ctx.media_roots.normalize(rec))
+    publish._queue(
+        ctx,
+        index,
+        key,
+        {
+            "content_hash": _sha(PNG),
+            "stamp": {"size_bytes": rec["size_bytes"], "mtime": rec["mtime"]},
+        },
+    )
+    monkeypatch.setattr(
+        publish,
+        "_write",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError(errno.EINVAL, "Invalid argument")),
+    )
+    publish._flush(ctx, index)  # must not raise
+    assert publish._pending_count(ctx, index) == 1  # kept for a later flush / finalize

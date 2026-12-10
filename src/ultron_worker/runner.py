@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +63,7 @@ OUTBOX_LIMIT = 200  # queued job events kept while the backbone is unreachable (
 # backbone keeps failing can't hold the queue, or the card reports waiting on it, forever.
 EVENT_ATTEMPTS = 5
 ERROR_CHARS = 200  # of a failed item's error in a progress summary (the event data has all of it)
+TRACE_MAX = 3000  # tail of a failure traceback kept in the park note (notes cap at 4000 chars)
 # How a run ended (its job status), as the stage-lights panel words it.
 RUN_RESULTS = {
     "finished": "finished",
@@ -702,6 +705,7 @@ class Runner:
             if control := self.controls.halt_for(tid):  # landed during the last item
                 raise self._halt(kind, spec, items, results, ctx, control)
             self.board.update_current(current_item="writing output")
+            self.store.update_job(tid, current_item="writing output")
             ordered: list[tuple[WorkItem, dict[str, Any]]] = [(it, results[it.key]) for it in items]
             output = kind.finalize(spec, ordered, ctx)
             active = self.store.add_active(tid, clock.lap())
@@ -777,13 +781,23 @@ class Runner:
             **extra,
         )
 
-    def _fail(self, tid: str, error: str, *, retryable: bool) -> None:
+    def _fail(self, tid: str, error: str, *, retryable: bool, trace: str | None = None) -> None:
         job = self.store.job(tid) or {"attempts": 0}
         attempts = int(job["attempts"]) + 1
+        failed_item = job.get("current_item")
+        if trace is None and sys.exc_info()[0] is not None:
+            trace = traceback.format_exc()
         if retryable and attempts < self.cfg.max_attempts:
             self.store.update_job(
-                tid, status="retry_wait", attempts=attempts, error=error, current_item=None
+                tid,
+                status="retry_wait",
+                attempts=attempts,
+                error=error,
+                failed_item=failed_item,
+                error_trace=trace,
+                current_item=None,
             )
+            extra = {"current_item": failed_item} if failed_item else {}
             self._safe_event(
                 "retry",
                 tid,
@@ -792,18 +806,32 @@ class Runner:
                 attempt=attempts,
                 max_attempts=self.cfg.max_attempts,
                 error=error,
+                **extra,
             )
-            log.warning("job %s attempt %s failed, will retry: %s", tid, attempts, error)
+            log.warning(
+                "job %s attempt %s failed%s, will retry: %s",
+                tid,
+                attempts,
+                f" on {failed_item}" if failed_item else "",
+                error,
+            )
             return
         self.store.update_job(
             tid,
             status="failing",
             attempts=attempts,
             error=error,
+            failed_item=failed_item,
+            error_trace=trace,
             current_item=None,
             finished_at=now_iso(),
         )
-        log.error("job %s needs David: %s", tid, error)
+        log.error(
+            "job %s needs David%s: %s",
+            tid,
+            f" on {failed_item}" if failed_item else "",
+            error,
+        )
 
     def _report(self, tid: str, job: dict[str, Any]) -> None:
         """Deliver a finished/failed job to the card. Safe to repeat: a report cut off by the
@@ -833,6 +861,20 @@ class Runner:
             ]
         else:
             final = "needs_david"
+            failed_item = job.get("failed_item")
+            where = f" on item {failed_item}" if failed_item else ""
+            trace = (job.get("error_trace") or "").strip()
+            if len(trace) > TRACE_MAX:
+                trace = "...\n" + trace[-TRACE_MAX:]
+            park_note = (
+                f"Ultron stopped after {job['attempts']} attempt(s), "
+                f"{job['done']}/{job['total']} items checkpointed{where}: "
+                f"{job['error']}"
+            )
+            if trace:
+                park_note += f"\nTraceback:\n{trace}"
+            park_note += "\nRe-dispatch the card to resume from the checkpoint."
+            failed_extra = {"failed_item": failed_item} if failed_item else {}
             calls = [
                 lambda: self.bb.event(
                     "failed",
@@ -843,15 +885,9 @@ class Runner:
                     attempts=job["attempts"],
                     items_done=job["done"],
                     items_total=job["total"],
+                    **failed_extra,
                 ),
-                lambda: self.bb.note(
-                    tid,
-                    f"Ultron stopped after {job['attempts']} attempt(s), "
-                    f"{job['done']}/{job['total']} items checkpointed: "
-                    f"{job['error']}\nRe-dispatch the card to resume from the "
-                    f"checkpoint.",
-                    kind="action",
-                ),
+                lambda: self.bb.note(tid, park_note, kind="action"),
                 lambda: self.bb.transition(tid, "needs_david", note=job["error"][:500]),
             ]
         if not self._backbone_down:  # else this poll's flush just failed: one try per poll

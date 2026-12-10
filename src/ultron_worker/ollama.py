@@ -67,7 +67,10 @@ class Ollama:
     ) -> str:
         body: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
         if images:
-            body["images"] = [base64.b64encode(p.read_bytes()).decode() for p in images]
+            try:
+                body["images"] = [base64.b64encode(p.read_bytes()).decode() for p in images]
+            except OSError as exc:
+                raise OllamaError(f"can't read image for model: {exc}") from exc
         if json_format:
             body["format"] = "json"
         if options:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -301,7 +302,16 @@ def atomic_write_text(path: Path, text: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
             fh.flush()
-            os.fsync(fh.fileno())
+            try:
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                # Some SMB/network shares reject fsync/FlushFileBuffers with EINVAL/ENOSYS.
+                if exc.errno not in (
+                    errno.EINVAL,
+                    errno.ENOSYS,
+                    getattr(errno, "ENOTSUP", errno.EINVAL),
+                ):
+                    raise
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):

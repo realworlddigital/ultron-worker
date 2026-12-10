@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at TEXT, finished_at TEXT, updated_at TEXT,
     error TEXT, outputs TEXT, summary TEXT,
     spec TEXT,  -- kind/model/params the checkpoints were made with
-    report_step INTEGER NOT NULL DEFAULT 0  -- report calls already delivered
+    report_step INTEGER NOT NULL DEFAULT 0,  -- report calls already delivered
+    failed_item TEXT,  -- item in flight when the last failure happened
+    error_trace TEXT   -- traceback of the last failure (for park notes)
 );
 CREATE TABLE IF NOT EXISTS items (
     task_id TEXT NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, done_at TEXT NOT NULL,
@@ -55,6 +57,8 @@ CREATE TABLE IF NOT EXISTS status (
 MIGRATIONS = (
     ("jobs", "spec", "TEXT"),
     ("jobs", "report_step", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "failed_item", "TEXT"),
+    ("jobs", "error_trace", "TEXT"),
     ("items", "timing", "TEXT"),
 )
 STAGES_KEY = "stages"  # status row: the latest job's stage counts (lights after it ends)
@@ -135,8 +139,8 @@ class Store:
                     )
                 db.execute(
                     "UPDATE jobs SET title=?,kind=?,model=?,output=?,spec=?,status='running',"
-                    "attempts=?,error=NULL,finished_at=NULL,report_step=0,updated_at=? "
-                    "WHERE task_id=?",
+                    "attempts=?,current_item=NULL,error=NULL,failed_item=NULL,error_trace=NULL,"
+                    "finished_at=NULL,report_step=0,updated_at=? WHERE task_id=?",
                     (title, kind, model, output, spec, attempts, ts, task_id),
                 )
         job = self.job(task_id)
