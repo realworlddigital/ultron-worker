@@ -200,9 +200,9 @@ class CatalogPublish(JobKind):
         if where is None:
             return {**result, "error": "no path under the configured media roots"}
         path = ctx.allowed(where, what="media file")
-        if not path.is_file():
-            return {**result, "error": "file missing on disk"}
         try:
+            if not path.is_file():
+                return {**result, "error": "file missing on disk"}
             stamp = file_stamp(path)
         except OSError as exc:
             raise ItemFailed(f"unreadable file (stat): {exc}") from exc

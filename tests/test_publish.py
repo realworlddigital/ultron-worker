@@ -545,6 +545,24 @@ def test_einval_in_stat_fsync_and_deferred_flush_do_not_kill_run(run, raw, monke
     assert "C002.mov" in note and "Invalid argument" in note
 
 
+def test_einval_in_is_file_is_isolated_to_item(run, raw, monkeypatch) -> None:
+    import errno
+
+    real_is_file = Path.is_file
+
+    def bad_is_file(self: Path) -> bool:
+        if self.name == "C002.mov":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", bad_is_file)
+    bb, note, report = run(orgs=ORGS, embed=False)
+    assert report["totals"]["created"] == 2
+    assert report["totals"]["duplicates"] == 1
+    assert report["totals"]["failed"] == 1
+    assert "C002.mov" in note and "Invalid argument" in note
+
+
 def test_flush_oserror_is_deferred_not_fatal(raw, monkeypatch) -> None:
     import errno
     from types import SimpleNamespace
