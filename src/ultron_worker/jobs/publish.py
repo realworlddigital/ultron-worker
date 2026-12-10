@@ -20,6 +20,7 @@ Metadata only: media bytes are never moved and nothing local or in the backbone 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -58,6 +59,7 @@ from .base import (
 from .transcribe import available, catalog_transcript
 from .vision import IMAGE_EXTS, VIDEO_EXTS, run_tool
 
+log = logging.getLogger("ultron")
 STORAGE_ID = "nas-main"
 FEEDER = "nas_mirror"
 PROBE_TIMEOUT = 90  # one ffprobe of a share file
@@ -73,6 +75,8 @@ HEX = re.compile(r"[0-9a-fA-F]{64}")
 FACET = re.compile(r"[a-z][a-z0-9_]{0,39}")
 TECHNICAL = ("duration_sec", "width", "height", "codec", "fps", "size_bytes")
 WRITEBACK_EVERY = 25  # pending hashes per index before they are flushed to it
+HASH_TRIES = 3  # retries on transient OS/SMB read errors (e.g. Windows EINVAL)
+HASH_BACKOFF = 0.5  # seconds before retrying a failed hash read
 REVERIFY_AFTER = timedelta(days=7)  # a location verified more recently is left as it is
 MAX_FLAT, MAX_FACET_ITEMS, MAX_LOCATIONS = 200, 50, 20
 NAMED_MAX = 20  # failures/holds named in the note; the report file has them all
@@ -196,9 +200,12 @@ class CatalogPublish(JobKind):
         if where is None:
             return {**result, "error": "no path under the configured media roots"}
         path = ctx.allowed(where, what="media file")
-        if not path.is_file():
-            return {**result, "error": "file missing on disk"}
-        stamp = file_stamp(path)
+        try:
+            if not path.is_file():
+                return {**result, "error": "file missing on disk"}
+            stamp = file_stamp(path)
+        except OSError as exc:
+            raise ItemFailed(f"unreadable file (stat): {exc}") from exc
         if has_stamp(rec) and not stamp_matches(rec, stamp):
             return {**result, "error": "file changed since it was tagged; re-tag before publishing"}
         try:
@@ -209,7 +216,7 @@ class CatalogPublish(JobKind):
         content_hash = _content_hash(rec)
         if content_hash is None:
             with ctx.timing.phase("hash"):
-                digest = sha256(path, ctx.stop)
+                digest = _hash_file(path, ctx.stop)
             if digest is None:
                 raise JobStopped
             content_hash = writeback["content_hash"] = f"sha256:{digest}"
@@ -245,6 +252,8 @@ class CatalogPublish(JobKind):
                 )
             )
             return result
+        except OSError as exc:
+            raise ItemFailed(f"OS error on {item.label}: {exc}") from exc
         finally:
             if item.payload.get("last") or _pending_count(ctx, index) >= WRITEBACK_EVERY:
                 _flush(ctx, index)
@@ -772,6 +781,29 @@ def _embedder(spec: JobSpec, ctx: JobContext, path: Path) -> Any:
     return run
 
 
+def _hash_file(path: Path, stop: Any) -> str | None:
+    """Hash ``path`` with bounded retries on transient OS/SMB read errors (e.g. Windows EINVAL);
+    a persistent OS error fails just this item via :class:`ItemFailed`."""
+    last: OSError | None = None
+    for attempt in range(HASH_TRIES):
+        try:
+            return sha256(path, stop)
+        except OSError as exc:
+            last = exc
+            if attempt == HASH_TRIES - 1:
+                break
+            log.warning(
+                "catalog_publish %s: hash read failed (attempt %d/%d), retrying: %s",
+                path,
+                attempt + 1,
+                HASH_TRIES,
+                exc,
+            )
+            if stop is not None and stop.wait(HASH_BACKOFF * (attempt + 1)):
+                return None
+    raise ItemFailed(f"unreadable file (hash): {last}") from last
+
+
 # ---- local write-back ----------------------------------------------------------------
 def _queue(ctx: JobContext, index: Path, key: tuple[str, str], fields: dict[str, Any]) -> None:
     pending = ctx.cache.setdefault(PENDING_CACHE, {}).setdefault(str(index), {})
@@ -795,38 +827,45 @@ def _write_back(results: list[tuple[WorkItem, dict[str, Any]]], ctx: JobContext)
 
 def _flush(ctx: JobContext, index: Path) -> None:
     """Write queued hashes (and probed technical metadata) into their records of ``index``.
-    A record that already has a field keeps it; nothing else in the index changes."""
-    pending = ctx.cache.get(PENDING_CACHE, {}).pop(str(index), None)
+    A record that already has a field keeps it; nothing else in the index changes.
+    A local/NAS OS error is logged and deferred rather than failing the item or run:
+    the hashes stay in the SQLite checkpoint and are retried on the next flush or finalize."""
+    pending_by_index = ctx.cache.get(PENDING_CACHE) or {}
+    pending = pending_by_index.get(str(index))
     if not pending:
         return
     roots: MediaRoots = ctx.media_roots
-    with _CATALOG_LOCK:
-        text = index.read_text(encoding="utf-8")
-        jsonl = index.suffix.lower() == ".jsonl"
-        doc: Any = None
-        if jsonl:
-            records = [json.loads(line) for line in text.splitlines() if line.strip()]
-        else:
-            doc = json.loads(text)
-            records = doc.get("items", []) if isinstance(doc, dict) else doc
-        changed = False
-        for rec in records:
-            if not isinstance(rec, dict):
-                continue
-            fields = dict(pending.get(roots.identity(rec)) or {})
-            stamp = fields.pop("stamp", None)
-            if stamp and has_stamp(rec) and not stamp_matches(rec, stamp):
-                continue  # the file was replaced and re-tagged since: that hash isn't its
-            for key, value in fields.items():
-                missing = _content_hash(rec) if key == "content_hash" else _technical(rec)
-                if missing is None:
-                    rec[key], changed = value, True
-        if not changed:
-            return
-        if jsonl:
-            _write(index, records)
-        else:
-            atomic_write_text(index, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    try:
+        with _CATALOG_LOCK:
+            text = index.read_text(encoding="utf-8")
+            jsonl = index.suffix.lower() == ".jsonl"
+            doc: Any = None
+            if jsonl:
+                records = [json.loads(line) for line in text.splitlines() if line.strip()]
+            else:
+                doc = json.loads(text)
+                records = doc.get("items", []) if isinstance(doc, dict) else doc
+            changed = False
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                fields = dict(pending.get(roots.identity(rec)) or {})
+                stamp = fields.pop("stamp", None)
+                if stamp and has_stamp(rec) and not stamp_matches(rec, stamp):
+                    continue  # the file was replaced and re-tagged since: that hash isn't its
+                for key, value in fields.items():
+                    missing = _content_hash(rec) if key == "content_hash" else _technical(rec)
+                    if missing is None:
+                        rec[key], changed = value, True
+            if changed:
+                if jsonl:
+                    _write(index, records)
+                else:
+                    atomic_write_text(index, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        log.warning("catalog_publish: index write-back to %s deferred: %s", index, exc)
+        return
+    pending_by_index.pop(str(index), None)
 
 
 def _counts(c: dict[str, int]) -> str:

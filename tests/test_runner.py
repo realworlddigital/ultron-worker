@@ -240,3 +240,54 @@ def test_run_forever_headless_background(make, library, tmp_path) -> None:
     t.join(timeout=10)
     assert bb.tasks["t1"]["status"] == "done" and out.exists()
     assert isinstance(runner, Runner) and len(ollama.calls) == 5
+
+
+def test_park_note_names_current_item_and_includes_traceback_for_any_kind(
+    make, library, tmp_path, monkeypatch
+) -> None:
+    import errno
+
+    from ultron_worker.jobs.vision import VisionTag
+
+    runner, bb, _ = make()
+    vision_card(bb, "t1", library, tmp_path / "tags.jsonl")
+    real_run = VisionTag.run_item
+
+    def boom_on_second(self, item, spec, ctx):
+        if Path(item.label).name == "b.png":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_run(self, item, spec, ctx)
+
+    monkeypatch.setattr(VisionTag, "run_item", boom_on_second)
+    for _ in range(4):
+        runner.tick()
+    assert bb.tasks["t1"]["status"] == "needs_david"
+    [(_, note)] = bb.notes
+    assert note["kind"] == "action"
+    assert "on item " in note["body"] and "b.png" in note["body"]
+    assert "Traceback (most recent call last):" in note["body"]
+    assert "boom_on_second" in note["body"]
+    assert "OSError: [Errno 22] Invalid argument" in note["body"]
+    [failed_ev] = [e for e in bb.events if e["action"] == "ultron.failed"]
+    assert failed_ev["data"]["failed_item"].endswith("b.png")
+
+
+def test_park_note_during_finalize_names_writing_output_and_traceback(
+    make, library, tmp_path, monkeypatch
+) -> None:
+    from ultron_worker.jobs.vision import VisionTag
+
+    runner, bb, _ = make()
+    vision_card(bb, "t1", library, tmp_path / "tags.jsonl")
+
+    def boom_finalize(self, spec, results, ctx):
+        raise RuntimeError("disk full while writing report")
+
+    monkeypatch.setattr(VisionTag, "finalize", boom_finalize)
+    for _ in range(4):
+        runner.tick()
+    assert bb.tasks["t1"]["status"] == "needs_david"
+    [(_, note)] = bb.notes
+    assert "on item writing output" in note["body"]
+    assert "Traceback (most recent call last):" in note["body"]
+    assert "boom_finalize" in note["body"]
